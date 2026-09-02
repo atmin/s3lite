@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -78,6 +80,7 @@ func sharedDriver() (driver.Driver, error) {
 // replication on, litestream owns checkpointing entirely (it checkpoints only
 // after capturing to the WAL end); without it there is no other checkpointer, so
 // SQLite's default stays.
+// path is interpolated, so it must have passed checkLocalPath first.
 func buildDSN(path string, readOnly bool, synchronous, txlock string, replicated bool) string {
 	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 	if readOnly {
@@ -94,6 +97,37 @@ func buildDSN(path string, readOnly bool, synchronous, txlock string, replicated
 		dsn += "&_pragma=wal_autocheckpoint(0)"
 	}
 	return dsn
+}
+
+// uriMetaChars are the characters SQLite reads as URI syntax inside a filename:
+// '#' opens a fragment, '?' opens the query buildDSN's pragmas live in, and '%'
+// begins a percent-escape.
+const uriMetaChars = "#?%"
+
+// checkLocalPath refuses a LocalPath the DSN would not read back as itself. Only
+// '?' truncates the DSN buildDSN renders today — the missing "file:" prefix turns
+// SQLite's URI parsing off, which is what spares '#' and '%'. All three are
+// refused anyway, because that immunity is a property of the current spelling
+// rather than of the path: one URI-only parameter in the DSN would restore the
+// prefix and silently re-open the other two.
+//
+// The alternative is escaping, and it is refused because a database already
+// standing under such a path is at the truncated path and works, self-
+// consistently, across reopens: escaping would look where the caller pointed,
+// find nothing, and open an empty database beside real data — and with
+// replication on it is worse, since litestream is given LocalPath unparsed and
+// would be replicating a file SQLite never writes. A refusal moves no bytes and
+// names the character to remove. Escaping is also not a local change: '%' is the
+// escape mechanism the other two ride, so covering it means owning the whole URI
+// grammar on every platform, including the Windows 'C:\' and '\\host\share'
+// spellings that work today only because nothing parses them.
+func checkLocalPath(path string) error {
+	i := strings.IndexAny(path, uriMetaChars)
+	if i < 0 {
+		return nil
+	}
+	return fmt.Errorf("s3lite: LocalPath %q is not usable: %q is SQLite URI syntax, so the file opened would not be the file named — a database path may not contain '#', '?' or '%%'",
+		path, path[i:i+1])
 }
 
 type stableConnector struct {

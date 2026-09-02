@@ -3,7 +3,10 @@ package s3lite
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -41,6 +44,117 @@ func TestBuildDSN(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestOpenRefusesAURIMetaCharacterInLocalPath: a LocalPath holding a character
+// SQLite reads as URI syntax is refused, with the character named, and nothing is
+// created. No directory is made here — the verdict comes from the path alone,
+// which is what lets it hold on Windows, where '?' cannot name a directory.
+func TestOpenRefusesAURIMetaCharacterInLocalPath(t *testing.T) {
+	for _, tc := range []struct{ name, dir, char string }{
+		{"hash", "my#db", "#"},
+		{"question", "my?db", "?"},
+		{"percent", "my%db", "%"},
+		{"percent escape", "my%2Fdb", "%"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			local := filepath.Join(root, tc.dir, "test.sqlite3")
+			db, err := Open(context.Background(), Config{LocalPath: local})
+			if err == nil {
+				_ = db.Close()
+				t.Fatalf("Open(%q) succeeded; it must refuse a path holding %q", local, tc.char)
+			}
+			if !strings.Contains(err.Error(), tc.char) {
+				t.Errorf("Open(%q) refused with %q, which does not name %q", local, err, tc.char)
+			}
+			if db != nil {
+				t.Errorf("Open(%q) refused it and still returned a DB", local)
+			}
+			// A refusal moves no bytes, least of all to the truncated path.
+			var found []string
+			if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if !d.IsDir() {
+					found = append(found, strings.TrimPrefix(p, root))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(found) != 0 {
+				t.Errorf("a refused Open left %q behind", found)
+			}
+		})
+	}
+}
+
+// TestOpenOpensTheFileLocalPathNames: the golden path, plus the reason the check
+// exists. Characters that are legal in a filename and mean something in a URI have
+// to reach SQLite as themselves, and two paths differing only after the character
+// the DSN used to truncate at must not resolve to one database.
+func TestOpenOpensTheFileLocalPathNames(t *testing.T) {
+	root := t.TempDir()
+	if err := checkLocalPath(root); err != nil {
+		t.Skipf("this machine's temp directory is itself refused: %v", err)
+	}
+	openAt := func(t *testing.T, dir string) (*DB, string) {
+		t.Helper()
+		local := filepath.Join(root, dir, "test.sqlite3")
+		db, err := Open(context.Background(), Config{
+			LocalPath:  local,
+			Migrations: []string{`CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)`},
+		})
+		if err != nil {
+			t.Fatalf("Open(%q): %v", local, err)
+		}
+		// Ask SQLite which file it opened rather than trusting that one appeared
+		// where it was wanted: the failure guarded against is a DSN that opens
+		// something else, and only SQLite can say what it opened.
+		var got string
+		if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&got); err != nil {
+			t.Fatalf("asking which file is open for %q: %v", local, err)
+		}
+		want, err := os.Stat(local)
+		if err != nil {
+			t.Fatalf("the DSN for %q opened %q instead: %v", local, got, err)
+		}
+		opened, err := os.Stat(got)
+		if err != nil {
+			t.Fatalf("s3lite reports %q open for %q, and it cannot be stat'd: %v", got, local, err)
+		}
+		if !os.SameFile(want, opened) {
+			t.Fatalf("the DSN for %q opened %q", local, got)
+		}
+		return db, local
+	}
+
+	for _, dir := range []string{"plain", "with space", "a+b", "a&b", "a=b", "café"} {
+		t.Run(dir, func(t *testing.T) {
+			db, _ := openAt(t, dir)
+			_ = db.Close()
+		})
+	}
+
+	t.Run("two databases sharing a prefix stay separate", func(t *testing.T) {
+		a, _ := openAt(t, "my-db")
+		defer func() { _ = a.Close() }()
+		b, _ := openAt(t, "my-other")
+		defer func() { _ = b.Close() }()
+
+		if _, err := a.Exec(`INSERT INTO items (name) VALUES ('a')`); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := b.QueryRow(`SELECT count(*) FROM items`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("the second database sees %d of the first's rows: they are one file", n)
+		}
+	})
 }
 
 func TestConnectHonoursContextDuringSwap(t *testing.T) {

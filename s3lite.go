@@ -21,7 +21,10 @@ import (
 
 // Config holds the options for Open.
 type Config struct {
-	// LocalPath is the on-disk path for the SQLite file. Required.
+	// LocalPath is the on-disk path for the SQLite file. Required. It may not
+	// contain '#', '?' or '%': SQLite reads all three as URI syntax inside a
+	// filename, so such a path would not open the file it names, and Open refuses
+	// it rather than escaping it (INVARIANTS.md #13).
 	LocalPath string
 
 	// RestoreFrom is a replica URL (file:// or s3://) to restore from on startup
@@ -379,6 +382,9 @@ type DB struct {
 func Open(ctx context.Context, cfg Config) (*DB, error) {
 	if cfg.LocalPath == "" {
 		return nil, errors.New("s3lite: LocalPath is required")
+	}
+	if err := checkLocalPath(cfg.LocalPath); err != nil {
+		return nil, err
 	}
 	// Normalize the connection pragmas up front so a typo fails Open loudly
 	// instead of silently producing a broken DSN on the first connection.

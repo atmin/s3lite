@@ -437,6 +437,36 @@ not-LTX, empty, truncated mid-header and mid-page).
 
 ---
 
+## 13. `LocalPath` opens the file it names, or `Open` refuses
+
+`LocalPath` is interpolated into the connection string, and SQLite reads `#`, `?` and
+`%` as URI syntax inside a filename: `#` opens a fragment, `?` opens the query the
+pragmas live in, and `%` begins a percent-escape. A path holding one does not open the
+file it names — it opens the prefix before the character, or, for a decodable escape,
+wherever the decoded path lands. Two databases whose paths differ only after the
+character would then be one file, and with replication on it is worse still, because
+litestream is handed `LocalPath` unparsed and would be replicating a file SQLite never
+writes.
+
+`Open` refuses such a path, naming the character, before it creates anything. Only `?`
+truncates the DSN as rendered today — the missing `file:` prefix turns URI parsing off,
+which is what spares `#` and `%` — and all three are refused anyway: that immunity is a
+property of the current spelling, not of the path, and one URI-only parameter in the DSN
+would restore the prefix and silently re-open the other two.
+
+Refusing rather than escaping is the decision. A database already standing under such a
+path is at the truncated path and works, self-consistently, across reopens; escaping
+would look where the caller pointed, find nothing, and open an empty database beside
+real data. A refusal moves no bytes and names the character to remove.
+
+*Enforced by:* `TestOpenRefusesAURIMetaCharacterInLocalPath` (each character refused by
+name, nothing created — the path alone decides, so no directory need exist) and
+`TestOpenOpensTheFileLocalPathNames` (the golden path over URI-meaningful but legal
+characters, each confirmed against SQLite's own `pragma_database_list`, plus two paths
+sharing a prefix staying two databases).
+
+---
+
 ## The chaos soak
 
 `TestChaosSingleWriterDurability` exercises invariants 1, 2, 5, and 7 together: four
