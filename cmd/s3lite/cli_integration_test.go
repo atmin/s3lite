@@ -186,13 +186,16 @@ func TestIdleShellYieldsLeaseToPeerS3(t *testing.T) {
 	}
 }
 
+// minioImage is the root package's pin: Silo, the MinIO fork, by tag and digest.
+const minioImage = "pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46"
+
 // startMinIOForCLI is the root package's MinIO harness, which is unexported there.
 // The shell is a separate package, and duplicating forty lines beats exporting a
 // test fixture from the library.
 func startMinIOForCLI(ctx context.Context, t *testing.T, bucket string) s3lite.S3Config {
 	t.Helper()
 
-	container, err := tcminio.Run(ctx, "minio/minio:RELEASE.2024-01-16T16-07-38Z")
+	container, err := tcminio.Run(ctx, minioImage)
 	if err != nil {
 		t.Fatalf("start minio: %v", err)
 	}

@@ -553,6 +553,13 @@ func TestWriterSurvivesReplicaOutageS3(t *testing.T) {
 	}
 }
 
+// minioImage is Silo, Pigsty's community fork of the MinIO server, pinned by
+// release tag and digest. MinIO no longer publishes minio/minio. Silo keeps the
+// protocol, the MINIO_* variables, the health endpoint the testcontainers module
+// waits on, and S3 conditional writes, which the lease needs. Its entrypoint
+// turns the module's `server /data` into `silo server /data`.
+const minioImage = "pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46"
+
 // minioEnv is a running MinIO container plus everything a test needs to talk to it:
 // the s3lite config pointing at it, and a raw SDK client for out-of-band object
 // manipulation (planting lock files, creating buckets).
@@ -566,7 +573,7 @@ type minioEnv struct {
 func startMinIO(ctx context.Context, t *testing.T, bucket string) minioEnv {
 	t.Helper()
 
-	container, err := tcminio.Run(ctx, "minio/minio:RELEASE.2024-01-16T16-07-38Z")
+	container, err := tcminio.Run(ctx, minioImage)
 	if err != nil {
 		t.Fatalf("start minio: %v", err)
 	}

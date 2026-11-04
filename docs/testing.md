@@ -50,7 +50,9 @@ go test -run '^$' -bench 'BenchmarkSeal|BenchmarkOpen' -benchmem
 
 Integration tests spin up a real MinIO container and exercise the `s3://`
 replica path end-to-end. Gated behind a build tag so they don't run in the
-default suite.
+default suite. The image is Silo (`pgsty/silo`), Pigsty's fork of the MinIO
+server, pinned by tag and digest in `integration_test.go`, because MinIO no
+longer publishes `minio/minio`.
 
 Requires a working Docker daemon (or Podman with the Docker socket exposed).
 
