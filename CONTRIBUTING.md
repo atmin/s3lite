@@ -51,7 +51,9 @@ Optional body explaining why, not what.
 
 **Types:** `feat` `fix` `refactor` `perf` `test` `ci` `chore` `docs` `revert` —
 breaking change appends `!`. Subject lowercase, imperative, no trailing period;
-em dash for a subtitle when a bare type isn't enough context.
+em dash for a subtitle when a bare type isn't enough context. No trailers:
+leave out `Co-Authored-By` and "Generated with" lines, also when an agent writes
+the commit.
 
 ## Testing — correctness is the product
 
