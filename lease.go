@@ -35,8 +35,10 @@ var newLeaserFunc = newLeaser
 // RoleWriter/RoleFollower — which demand a lease — surface it.
 var errNonS3Backup = errors.New("s3lite: leasing requires an s3:// BackupTo")
 
-// newLeaser builds an s3.Leaser whose lock object lives at "<BackupTo path>/lock.json"
-// on the same bucket as the replica, using the same S3 settings as replication.
+// newLeaser builds a tenureLeaser over an s3.Leaser whose lock object lives at
+// "<BackupTo path>/lock.json" on the same bucket as the replica, using the same S3
+// settings as replication. The base of the lock owner is owner, or <hostname>:<pid>
+// when owner is empty.
 func newLeaser(ctx context.Context, s3cfg S3Config, backupURL string, ttl time.Duration, owner string, logger *slog.Logger) (litestream.Leaser, error) {
 	u, err := url.Parse(backupURL)
 	if err != nil {
@@ -59,16 +61,13 @@ func newLeaser(ctx context.Context, s3cfg S3Config, backupURL string, ttl time.D
 	leaser.Bucket = bucket
 	leaser.Path = strings.TrimPrefix(u.Path, "/")
 	leaser.TTL = ttl
-	if owner != "" {
-		leaser.Owner = owner
-	}
 	leaser.SetClient(client)
 	leaser.SetLogger(logger)
-	return leaser, nil
+	return newTenureLeaser(leaser, owner), nil
 }
 
-// opaqueOwnerID is the lease owner an encrypted instance publishes when the caller
-// left Config.Owner empty: 16 random bytes, hex. This is lease policy, not part of the
+// opaqueOwnerID is the base of the lock owner that an encrypted instance publishes when
+// the caller left Config.Owner empty: 16 random bytes, hex. This is lease policy, not part of the
 // object format — litestream's default owner is hostname-derived, and an operator who
 // encrypts the replica generally does not want machine names readable in lock.json.
 // That object is not on the replica client's path and stays plaintext by design; the

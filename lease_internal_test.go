@@ -119,7 +119,10 @@ func cloneLease(l *litestream.Lease) *litestream.Lease {
 }
 
 type fakeLeaser struct {
-	lock         *fakeLock
+	lock *fakeLock
+	base string // the base of the lock owner, as in tenureLeaser
+	// owner is the lock owner of the last acquire, which its renewals write again. Only
+	// AcquireLease writes it, as in tenureLeaser.
 	owner        string
 	ttl          time.Duration
 	acquireN     atomic.Int64 // number of AcquireLease attempts that reached the lock
@@ -140,6 +143,11 @@ func (f *fakeLeaser) AcquireLease(ctx context.Context) (*litestream.Lease, error
 		return nil, err
 	}
 	f.acquireN.Add(1)
+	owner, err := newLockOwner(f.base)
+	if err != nil {
+		return nil, err
+	}
+	f.owner = owner
 	return f.lock.acquire(f.owner, f.ttl)
 }
 func (f *fakeLeaser) RenewLease(ctx context.Context, l *litestream.Lease) (*litestream.Lease, error) {
@@ -167,15 +175,16 @@ func (f *fakeLeaser) ReleaseLease(ctx context.Context, l *litestream.Lease) erro
 }
 
 // installFakeLeaser points newLeaserFunc at fakes bound to a shared lock for the
-// duration of the test. Each Open gets a leaser carrying its own Config.Owner.
+// duration of the test. Each Open gets a leaser whose lock owners start with its own
+// Config.Owner, or with defaultOwnerBase when Config.Owner is empty, as in newLeaser.
 func installFakeLeaser(t *testing.T, lock *fakeLock) {
 	t.Helper()
 	prev := newLeaserFunc
 	newLeaserFunc = func(_ context.Context, _ S3Config, _ string, ttl time.Duration, owner string, _ *slog.Logger) (litestream.Leaser, error) {
 		if owner == "" {
-			owner = "anon"
+			owner = defaultOwnerBase()
 		}
-		return &fakeLeaser{lock: lock, owner: owner, ttl: ttl}, nil
+		return &fakeLeaser{lock: lock, base: owner, ttl: ttl}, nil
 	}
 	t.Cleanup(func() { newLeaserFunc = prev })
 }
@@ -5865,5 +5874,136 @@ func TestFailedCopyKeepsFormerTenureState(t *testing.T) {
 	assertFormerTenureState(t, localPath, true, false, true)
 	if g := readLeaseGen(localPath + ".leasegen"); g != 1 {
 		t.Fatalf("the lease generation reads %d after a failed copy, want 1", g)
+	}
+}
+
+// --- The lock owner of each acquire (#9) -------------------------------------------------
+
+// isTenureID reports whether id is 16 bytes in hex.
+func isTenureID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, c := range id {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
+}
+
+// assertLockOwner checks that owner is base, "#" and a tenure id.
+func assertLockOwner(t *testing.T, owner, base string) {
+	t.Helper()
+	id, ok := strings.CutPrefix(owner, base+"#")
+	if !ok || !isTenureID(id) {
+		t.Fatalf("lock owner %q is not %q, # and a tenure id", owner, base)
+	}
+}
+
+func TestLockOwnerChangesAtEachAcquire(t *testing.T) {
+	// Each acquire writes a lock owner that no other acquire writes. The owner starts
+	// with Config.Owner, or with the default base when Config.Owner is empty.
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, owner, base string
+	}{
+		{"explicit owner", "node", "node"},
+		{"empty owner", "", defaultOwnerBase()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newMemS3()
+			l := newMemTenureLeaser(tc.owner, client)
+			l.TTL = -time.Second // each lease has expired by the next acquire
+			var owners []string
+			for i := 0; i < 2; i++ {
+				lease, err := l.AcquireLease(ctx)
+				if err != nil {
+					t.Fatalf("acquire %d: %v", i+1, err)
+				}
+				owner := client.lockOwner(t, memLockKey)
+				assertLockOwner(t, owner, tc.base)
+				if lease.Owner != owner {
+					t.Fatalf("acquire %d: the lease reports owner %q, the lock holds %q", i+1, lease.Owner, owner)
+				}
+				owners = append(owners, owner)
+			}
+			if owners[0] == owners[1] {
+				t.Fatalf("two acquires wrote the same lock owner %q", owners[0])
+			}
+		})
+	}
+}
+
+func TestRenewKeepsLockOwner(t *testing.T) {
+	// A renewal writes the lock owner of its acquire again.
+	ctx := context.Background()
+	client := newMemS3()
+	l := newMemTenureLeaser("node", client)
+	l.TTL = time.Minute
+	lease, err := l.AcquireLease(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acquired := client.lockOwner(t, memLockKey)
+	for i := 0; i < 2; i++ {
+		if lease, err = l.RenewLease(ctx, lease); err != nil {
+			t.Fatalf("renew %d: %v", i+1, err)
+		}
+		if got := client.lockOwner(t, memLockKey); got != acquired || lease.Owner != acquired {
+			t.Fatalf("renew %d: lock owner %q, lease owner %q, want the owner of the acquire %q", i+1, got, lease.Owner, acquired)
+		}
+	}
+}
+
+// installMemLeaser points newLeaserFunc at the leaser of newLeaser over client.
+func installMemLeaser(t *testing.T, client *memS3) {
+	t.Helper()
+	prev := newLeaserFunc
+	newLeaserFunc = func(_ context.Context, _ S3Config, _ string, ttl time.Duration, owner string, _ *slog.Logger) (litestream.Leaser, error) {
+		l := newMemTenureLeaser(owner, client)
+		l.TTL = ttl
+		return l, nil
+	}
+	t.Cleanup(func() { newLeaserFunc = prev })
+}
+
+func TestLockOwnerOfEncryptedInstanceIsOpaque(t *testing.T) {
+	// With a key and an empty Config.Owner, the lock owner is the opaque id of Open and a
+	// tenure id, and holds no hostname. Without a key, it starts with the default base.
+	ctx := context.Background()
+	hostname, _ := os.Hostname()
+	for _, tc := range []struct {
+		name   string
+		key    []byte
+		opaque bool
+	}{
+		{"encrypted", testKey(0xd1), true},
+		{"unencrypted", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newMemS3()
+			installMemLeaser(t, client)
+			db, err := Open(ctx, Config{
+				LocalPath: filepath.Join(t.TempDir(), "db.sqlite3"), BackupTo: "file://" + t.TempDir(),
+				Role: RoleWriter, LeaseTTL: time.Minute, EncryptionKey: tc.key, Migrations: []string{itemsSchema},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			owner := client.lockOwner(t, memLockKey)
+			if !tc.opaque {
+				assertLockOwner(t, owner, defaultOwnerBase())
+				return
+			}
+			if hostname != "" && strings.Contains(owner, hostname) {
+				t.Fatalf("lock owner %q holds the hostname", owner)
+			}
+			if !isTenureID(db.cfg.Owner) {
+				t.Fatalf("the base %q is not an opaque id", db.cfg.Owner)
+			}
+			assertLockOwner(t, owner, db.cfg.Owner)
+		})
 	}
 }

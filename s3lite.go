@@ -136,8 +136,11 @@ type Config struct {
 	// is used. Ignored without an s3:// BackupTo.
 	LeaseTTL time.Duration
 
-	// Owner is the lease owner id recorded in the lock file for diagnostics. When
-	// empty, litestream generates one (hostname:pid). Ignored without an s3:// BackupTo.
+	// Owner is the base of the lock owner, the owner id that the lock file records for
+	// diagnostics. Each acquire records "<Owner>#<tenure id>", with a new tenure id of
+	// 16 random bytes in hex, and its renewals keep it. When empty, the base is
+	// hostname:pid, or an opaque random id when EncryptionKey is set. Ignored without
+	// an s3:// BackupTo.
 	Owner string
 
 	// FollowerRefreshInterval, when > 0, makes a follower periodically catch up to the
