@@ -1,0 +1,442 @@
+diff --git a/file/ledger_1_test.go b/file/ledger_1_test.go
+new file mode 100644
+index 0000000..794fc2e
+--- /dev/null
++++ b/file/ledger_1_test.go
+@@ -0,0 +1,125 @@
++package file_test
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/superfly/ltx"
++
++	"github.com/atmin/s3lite/internal/litestream/file"
++)
++
++// ledger1Body is a body that is not a readable LTX stream and supplies the LTX
++// header timestamp itself, through litestream.LTXTimestamper. An encrypting
++// caller has this shape.
++type ledger1Body struct {
++	io.Reader
++	ts time.Time
++}
++
++func (b *ledger1Body) LTXTimestamp() time.Time { return b.ts }
++
++// ledger1SeekableBody is the same body with a known size, which a backend may
++// rewind.
++type ledger1SeekableBody struct {
++	*bytes.Reader
++	ts time.Time
++}
++
++func (b *ledger1SeekableBody) LTXTimestamp() time.Time { return b.ts }
++
++// ledger1LTX returns a valid LTX file with no pages, whose header carries ts.
++// minTXID must be above 1: a file from TXID 1 is a snapshot, which has no
++// pre-apply checksum.
++func ledger1LTX(t *testing.T, minTXID, maxTXID ltx.TXID, ts time.Time) []byte {
++	t.Helper()
++	var buf bytes.Buffer
++	enc, err := ltx.NewEncoder(&buf)
++	if err != nil {
++		t.Fatalf("NewEncoder: %v", err)
++	}
++	if err := enc.EncodeHeader(ltx.Header{
++		Version:          ltx.Version,
++		PageSize:         4096,
++		MinTXID:          minTXID,
++		MaxTXID:          maxTXID,
++		Timestamp:        ts.UnixMilli(),
++		PreApplyChecksum: ltx.ChecksumFlag | 1,
++	}); err != nil {
++		t.Fatalf("EncodeHeader: %v", err)
++	}
++	enc.SetPostApplyChecksum(ltx.ChecksumFlag)
++	if err := enc.Close(); err != nil {
++		t.Fatalf("Close: %v", err)
++	}
++	return buf.Bytes()
++}
++
++// TestLedger1_WriteLTXFile_LTXTimestamp proves ledger row 1: a body that
++// implements litestream.LTXTimestamper is written byte for byte and never
++// peeked, so it need not be LTX, and its timestamp becomes the CreatedAt and
++// the ModTime of the file.
++func TestLedger1_WriteLTXFile_LTXTimestamp(t *testing.T) {
++	// An LTX header holds milliseconds, so the timestamp has no finer part.
++	want := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
++	payload := []byte("not an LTX stream, only opaque bytes")
++
++	for _, tc := range []struct {
++		name string
++		body io.Reader
++	}{
++		{"Stream", &ledger1Body{Reader: bytes.NewReader(payload), ts: want}},
++		{"Seekable", &ledger1SeekableBody{Reader: bytes.NewReader(payload), ts: want}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			c := file.NewReplicaClient(t.TempDir())
++
++			info, err := c.WriteLTXFile(context.Background(), 0, 1, 2, tc.body)
++			if err != nil {
++				t.Fatalf("WriteLTXFile: %v", err)
++			}
++			if !info.CreatedAt.Equal(want) {
++				t.Fatalf("CreatedAt = %v, want %v", info.CreatedAt, want)
++			}
++			if info.Size != int64(len(payload)) {
++				t.Fatalf("Size = %d, want %d", info.Size, len(payload))
++			}
++
++			got, err := os.ReadFile(c.LTXFilePath(0, 1, 2))
++			if err != nil {
++				t.Fatal(err)
++			}
++			if !bytes.Equal(got, payload) {
++				t.Fatalf("stored body = %q, want %q", got, payload)
++			}
++			fi, err := os.Stat(c.LTXFilePath(0, 1, 2))
++			if err != nil {
++				t.Fatal(err)
++			}
++			if !fi.ModTime().Equal(want) {
++				t.Fatalf("ModTime = %v, want %v", fi.ModTime(), want)
++			}
++		})
++	}
++
++	// A plain reader still takes the peek path: the timestamp comes from the LTX
++	// header, and a body that is not LTX fails.
++	t.Run("PlainReaderPeeks", func(t *testing.T) {
++		c := file.NewReplicaClient(t.TempDir())
++
++		info, err := c.WriteLTXFile(context.Background(), 0, 2, 2, bytes.NewReader(ledger1LTX(t, 2, 2, want)))
++		if err != nil {
++			t.Fatalf("WriteLTXFile: %v", err)
++		}
++		if !info.CreatedAt.Equal(want) {
++			t.Fatalf("CreatedAt = %v, want the header timestamp %v", info.CreatedAt, want)
++		}
++		if _, err := c.WriteLTXFile(context.Background(), 0, 3, 4, bytes.NewReader(payload)); err == nil {
++			t.Fatal("WriteLTXFile accepted a plain reader that is not LTX")
++		}
++	})
++}
+diff --git a/file/replica_client.go b/file/replica_client.go
+index 77d4c08..7ff00e6 100644
+--- a/file/replica_client.go
++++ b/file/replica_client.go
+@@ -161,19 +161,27 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
+ 		fileInfo, dirInfo = db.FileInfo(), db.DirInfo()
+ 	}
+ 
+-	// Use TeeReader to peek at LTX header while preserving data for upload
+-	var buf bytes.Buffer
+-	teeReader := io.TeeReader(rd, &buf)
++	var timestamp time.Time
++	var fullReader io.Reader = rd
++	if ts, ok := rd.(litestream.LTXTimestamper); ok {
++		// The body is not a readable LTX stream (it transforms the bytes on the
++		// way out) and supplies the header timestamp itself. See LTXTimestamper.
++		timestamp = ts.LTXTimestamp().UTC()
++	} else {
++		// Use TeeReader to peek at LTX header while preserving data for upload
++		var buf bytes.Buffer
++		teeReader := io.TeeReader(rd, &buf)
++
++		// Extract timestamp from LTX header
++		hdr, _, err := ltx.PeekHeader(teeReader)
++		if err != nil {
++			return nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
++		}
++		timestamp = time.UnixMilli(hdr.Timestamp).UTC()
+ 
+-	// Extract timestamp from LTX header
+-	hdr, _, err := ltx.PeekHeader(teeReader)
+-	if err != nil {
+-		return nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
++		// Combine buffered data with rest of reader
++		fullReader = io.MultiReader(&buf, rd)
+ 	}
+-	timestamp := time.UnixMilli(hdr.Timestamp).UTC()
+-
+-	// Combine buffered data with rest of reader
+-	fullReader := io.MultiReader(&buf, rd)
+ 
+ 	// Ensure parent directory exists.
+ 	filename := c.LTXFilePath(level, minTXID, maxTXID)
+diff --git a/replica_client.go b/replica_client.go
+index 7705622..03a4be6 100644
+--- a/replica_client.go
++++ b/replica_client.go
+@@ -9,12 +9,29 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"log/slog"
++	"time"
+ 
+ 	"github.com/superfly/ltx"
+ )
+ 
+ var ErrStopIter = errors.New("stop iterator")
+ 
++// LTXTimestamper is an optional interface for the io.Reader passed to
++// ReplicaClient.WriteLTXFile. Backends record the LTX header's timestamp as
++// object metadata (it is what timestamp-based restore and retention read back),
++// and normally obtain it by peeking the header out of the upload stream. A body
++// that is not a readable LTX stream — a caller that transforms the bytes on the
++// way out, e.g. by encrypting or compressing them — cannot be peeked, so it may
++// instead supply the timestamp directly by implementing this interface.
++//
++// It is purely additive: a reader that does not implement it (an *os.File, an
++// io.PipeReader, a bytes.Reader — every caller in litestream) takes the
++// unchanged peek path.
++type LTXTimestamper interface {
++	// LTXTimestamp returns the timestamp of the LTX header this body carries.
++	LTXTimestamp() time.Time
++}
++
+ // ReplicaClient represents client to connect to a Replica.
+ type ReplicaClient interface {
+ 	// Type returns the type of client.
+diff --git a/s3/ledger_1_test.go b/s3/ledger_1_test.go
+new file mode 100644
+index 0000000..684a5fa
+--- /dev/null
++++ b/s3/ledger_1_test.go
+@@ -0,0 +1,166 @@
++package s3_test
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/superfly/ltx"
++
++	"github.com/atmin/s3lite/internal/litestream/s3"
++)
++
++// ledger1Body is a body that is not a readable LTX stream and supplies the LTX
++// header timestamp itself, through litestream.LTXTimestamper. An encrypting
++// caller has this shape.
++type ledger1Body struct {
++	io.Reader
++	ts time.Time
++}
++
++func (b *ledger1Body) LTXTimestamp() time.Time { return b.ts }
++
++// ledger1SeekableBody is the same body with a known size, which the client
++// uploads by another path.
++type ledger1SeekableBody struct {
++	*bytes.Reader
++	ts time.Time
++}
++
++func (b *ledger1SeekableBody) LTXTimestamp() time.Time { return b.ts }
++
++// ledger1LTX returns a valid LTX file with no pages, whose header carries ts.
++// minTXID must be above 1: a file from TXID 1 is a snapshot, which has no
++// pre-apply checksum.
++func ledger1LTX(t *testing.T, minTXID, maxTXID ltx.TXID, ts time.Time) []byte {
++	t.Helper()
++	var buf bytes.Buffer
++	enc, err := ltx.NewEncoder(&buf)
++	if err != nil {
++		t.Fatalf("NewEncoder: %v", err)
++	}
++	if err := enc.EncodeHeader(ltx.Header{
++		Version:          ltx.Version,
++		PageSize:         4096,
++		MinTXID:          minTXID,
++		MaxTXID:          maxTXID,
++		Timestamp:        ts.UnixMilli(),
++		PreApplyChecksum: ltx.ChecksumFlag | 1,
++	}); err != nil {
++		t.Fatalf("EncodeHeader: %v", err)
++	}
++	enc.SetPostApplyChecksum(ltx.ChecksumFlag)
++	if err := enc.Close(); err != nil {
++		t.Fatalf("Close: %v", err)
++	}
++	return buf.Bytes()
++}
++
++// ledger1Put is one PUT request that the fake S3 server received.
++type ledger1Put struct {
++	header http.Header
++	body   []byte
++}
++
++// ledger1Client returns a client for a fake S3 server that records each PUT
++// request and answers it with an ETag.
++func ledger1Client(t *testing.T) (*s3.ReplicaClient, <-chan ledger1Put) {
++	t.Helper()
++	puts := make(chan ledger1Put, 4)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, _ := io.ReadAll(r.Body)
++		if r.Method == http.MethodPut {
++			select {
++			case puts <- ledger1Put{header: r.Header.Clone(), body: body}:
++			default:
++			}
++			w.Header().Set("ETag", `"ledger-1"`)
++		}
++		w.WriteHeader(http.StatusOK)
++	}))
++	t.Cleanup(server.Close)
++
++	c := s3.NewReplicaClient()
++	c.Bucket = "bucket"
++	c.Path = "replica"
++	c.Region = "us-east-1"
++	c.Endpoint = server.URL
++	c.ForcePathStyle = true
++	c.AccessKeyID = "access-key"
++	c.SecretAccessKey = "secret-key"
++	if err := c.Init(context.Background()); err != nil {
++		t.Fatalf("Init: %v", err)
++	}
++	return c, puts
++}
++
++// TestLedger1_WriteLTXFile_LTXTimestamp proves ledger row 1: a body that
++// implements litestream.LTXTimestamper is uploaded byte for byte and never
++// peeked, so it need not be LTX, and its timestamp is the CreatedAt and the
++// timestamp metadata of the object.
++func TestLedger1_WriteLTXFile_LTXTimestamp(t *testing.T) {
++	want := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
++	payload := []byte("not an LTX stream, only opaque bytes")
++
++	for _, tc := range []struct {
++		name string
++		body io.Reader
++	}{
++		{"Stream", &ledger1Body{Reader: bytes.NewReader(payload), ts: want}},
++		{"Seekable", &ledger1SeekableBody{Reader: bytes.NewReader(payload), ts: want}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			c, puts := ledger1Client(t)
++
++			info, err := c.WriteLTXFile(context.Background(), 0, 1, 2, tc.body)
++			if err != nil {
++				t.Fatalf("WriteLTXFile: %v", err)
++			}
++			if !info.CreatedAt.Equal(want) {
++				t.Fatalf("CreatedAt = %v, want %v", info.CreatedAt, want)
++			}
++			if info.Size != int64(len(payload)) {
++				t.Fatalf("Size = %d, want %d", info.Size, len(payload))
++			}
++
++			var put ledger1Put
++			select {
++			case put = <-puts:
++			case <-time.After(5 * time.Second):
++				t.Fatal("the server received no PUT request")
++			}
++			got := put.header.Get("x-amz-meta-" + s3.MetadataKeyTimestamp)
++			parsed, err := time.Parse(time.RFC3339Nano, got)
++			if err != nil {
++				t.Fatalf("timestamp metadata %q: %v", got, err)
++			}
++			if !parsed.Equal(want) {
++				t.Fatalf("timestamp metadata = %v, want %v", parsed, want)
++			}
++			if !bytes.Equal(put.body, payload) {
++				t.Fatalf("uploaded body = %q, want %q", put.body, payload)
++			}
++		})
++	}
++
++	// A plain reader still takes the peek path: a valid LTX body uploads, and a
++	// body that is not LTX fails.
++	t.Run("PlainReaderPeeks", func(t *testing.T) {
++		c, _ := ledger1Client(t)
++
++		info, err := c.WriteLTXFile(context.Background(), 0, 2, 2, bytes.NewReader(ledger1LTX(t, 2, 2, want)))
++		if err != nil {
++			t.Fatalf("WriteLTXFile: %v", err)
++		}
++		if !info.CreatedAt.Equal(want) {
++			t.Fatalf("CreatedAt = %v, want the header timestamp %v", info.CreatedAt, want)
++		}
++		if _, err := c.WriteLTXFile(context.Background(), 0, 3, 4, bytes.NewReader(payload)); err == nil {
++			t.Fatal("WriteLTXFile accepted a plain reader that is not LTX")
++		}
++	})
++}
+diff --git a/s3/replica_client.go b/s3/replica_client.go
+index bd63e30..c4287fb 100644
+--- a/s3/replica_client.go
++++ b/s3/replica_client.go
+@@ -793,15 +793,22 @@ func (c *ReplicaClient) uploadSizedLTX(ctx context.Context, key string, rs io.Re
+ 		return 0, time.Time{}, nil, fmt.Errorf("s3: rewind ltx file %s: %w", key, err)
+ 	}
+ 
+-	// Extract timestamp from LTX header, then rewind so the upload sees the
+-	// full file.
+-	hdr, _, err := ltx.PeekHeader(rs)
+-	if err != nil {
+-		return 0, time.Time{}, nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
+-	}
+-	timestamp := time.UnixMilli(hdr.Timestamp).UTC()
+-	if _, err := rs.Seek(start, io.SeekStart); err != nil {
+-		return 0, time.Time{}, nil, fmt.Errorf("s3: rewind ltx file %s: %w", key, err)
++	var timestamp time.Time
++	if ts, ok := rs.(litestream.LTXTimestamper); ok {
++		// The body is not a readable LTX stream (it transforms the bytes on the
++		// way out) and supplies the header timestamp itself. See LTXTimestamper.
++		timestamp = ts.LTXTimestamp().UTC()
++	} else {
++		// Extract timestamp from LTX header, then rewind so the upload sees the
++		// full file.
++		hdr, _, err := ltx.PeekHeader(rs)
++		if err != nil {
++			return 0, time.Time{}, nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
++		}
++		timestamp = time.UnixMilli(hdr.Timestamp).UTC()
++		if _, err := rs.Seek(start, io.SeekStart); err != nil {
++			return 0, time.Time{}, nil, fmt.Errorf("s3: rewind ltx file %s: %w", key, err)
++		}
+ 	}
+ 
+ 	input := c.putObjectInput(key, timestamp)
+@@ -828,13 +835,20 @@ func (c *ReplicaClient) uploadSizedLTX(ctx context.Context, key string, rs io.Re
+ // uploadStreamedLTX uploads from a reader of unknown size, buffering up to
+ // the part size to determine whether the object fits in a single PutObject.
+ func (c *ReplicaClient) uploadStreamedLTX(ctx context.Context, key string, r io.Reader, partSize int64) (int64, time.Time, *string, error) {
+-	// Use TeeReader to peek at LTX header while preserving data for upload
+ 	var buf bytes.Buffer
+-	hdr, _, err := ltx.PeekHeader(io.TeeReader(r, &buf))
+-	if err != nil {
+-		return 0, time.Time{}, nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
++	var timestamp time.Time
++	if ts, ok := r.(litestream.LTXTimestamper); ok {
++		// The body is not a readable LTX stream (it transforms the bytes on the
++		// way out) and supplies the header timestamp itself. See LTXTimestamper.
++		timestamp = ts.LTXTimestamp().UTC()
++	} else {
++		// Use TeeReader to peek at LTX header while preserving data for upload
++		hdr, _, err := ltx.PeekHeader(io.TeeReader(r, &buf))
++		if err != nil {
++			return 0, time.Time{}, nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
++		}
++		timestamp = time.UnixMilli(hdr.Timestamp).UTC()
+ 	}
+-	timestamp := time.UnixMilli(hdr.Timestamp).UTC()
+ 
+ 	if _, err := io.CopyN(&buf, r, partSize-int64(buf.Len())); err != nil && !errors.Is(err, io.EOF) {
+ 		return 0, time.Time{}, nil, fmt.Errorf("s3: buffer ltx stream %s: %w", key, err)
