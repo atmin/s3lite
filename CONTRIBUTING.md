@@ -85,6 +85,9 @@ go test -tags=integration -race ./...    # + real MinIO via testcontainers (need
 ```
 
 `make fmt vet test test-integration` wraps all four. Both suites run in CI on
-every push and pull request.
+every push and pull request. CI also checks the copy of litestream: its job
+`litestream-copy` clones upstream, checks that the tag in
+`internal/litestream/UPSTREAM` still names the commit recorded there, and runs
+`scripts/vendor-litestream.sh --check` with that tag.
 Podman/Colima socket quirks and the allocation benchmarks (`make bench`) are in
 [docs/testing.md](docs/testing.md).

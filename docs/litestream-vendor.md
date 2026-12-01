@@ -37,6 +37,11 @@ was. Without a clone path, the script clones upstream at the tag. With `--check`
 fails when the copy on disk differs from the tree that it builds, so a hand edit of the
 copy fails the check.
 
+CI runs the check on every push to `master` and every pull request against `master`,
+in the job `litestream-copy` of `.github/workflows/ci.yml`. The job clones upstream with
+its tags, and fails when the tag in `UPSTREAM` no longer names the commit in `UPSTREAM`.
+Then it runs the script with `--check` and that tag.
+
 ## The ledger
 
 Each row is one patch file in `internal/litestream/patches/`, and one ledger test that

@@ -40,3 +40,29 @@ jobs:
       # /var/run/docker.sock with no extra configuration.
       - name: go test (integration, race)
         run: go test -tags=integration -race -count=1 ./...
+
+  # internal/litestream/ must equal upstream litestream at the tag in UPSTREAM, with
+  # the patch files applied. The tag must still name the commit in UPSTREAM, so a
+  # tag that upstream moved fails the job instead of changing the copy unseen.
+  litestream-copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: clone upstream litestream with its tags
+        run: |
+          address=$(sed -n 's/^address: //p' internal/litestream/UPSTREAM)
+          git clone --quiet "$address" "$RUNNER_TEMP/litestream"
+      - name: check that the tag names the commit in UPSTREAM
+        run: |
+          tag=$(sed -n 's/^tag: //p' internal/litestream/UPSTREAM)
+          want=$(sed -n 's/^commit: //p' internal/litestream/UPSTREAM)
+          got=$(git -C "$RUNNER_TEMP/litestream" rev-parse --verify --quiet "$tag^{commit}") || got=
+          if [ "$got" != "$want" ]; then
+            echo "The tag $tag of upstream names '$got', but UPSTREAM records $want." >&2
+            exit 1
+          fi
+      - name: check the copy against upstream and the patch files
+        run: |
+          tag=$(sed -n 's/^tag: //p' internal/litestream/UPSTREAM)
+          scripts/vendor-litestream.sh --check "$tag" "$RUNNER_TEMP/litestream"
