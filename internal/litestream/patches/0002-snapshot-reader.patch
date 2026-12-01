@@ -1,0 +1,202 @@
+diff --git a/db.go b/db.go
+index c86754f..e64bf02 100644
+--- a/db.go
++++ b/db.go
+@@ -2294,7 +2294,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor,
+ 				s.snapshotting = true
+ 				s.reason = info.reason
+ 			})
+-		if err := db.writeLTXFromDB(ctx, pageEncoder, walFile, commit, pageMap); err != nil {
++		if err := db.writeLTXFromDB(ctx, pageEncoder, db.f, walFile, commit, pageMap); err != nil {
+ 			if isDiskFullError(err) {
+ 				return result, NewLTXError("stage-write", tmpFilename, 0, uint64(txID), uint64(txID), fmt.Errorf("%w: %w", ErrDiskFull, err))
+ 			}
+@@ -2412,7 +2412,12 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor,
+ 	return result, nil
+ }
+ 
+-func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, walFile *os.File, commit uint32, pageMap map[uint32]int64) error {
++// writeLTXFromDB encodes every page up to commit, taking each page from the WAL
++// when pageMap has it and from dbFile otherwise. dbFile is passed in rather than
++// read off db.f because the snapshot path runs in a goroutine that outlives its
++// caller: DB.Close nils db.f, so a snapshot still streaming would race that
++// write and then fail its reads with "invalid argument" on a closed file.
++func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, dbFile io.ReaderAt, walFile *os.File, commit uint32, pageMap map[uint32]int64) error {
+ 	lockPgno := ltx.LockPgno(uint32(db.pageSize))
+ 	data := make([]byte, db.pageSize)
+ 
+@@ -2448,7 +2453,7 @@ func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, walFile *o
+ 		db.Logger.Log(ctx, internal.LevelTrace, "encode page from database", "offset", offset, "pgno", pgno)
+ 
+ 		// Otherwise read directly from the database file.
+-		if _, err := db.f.ReadAt(data, offset); err != nil {
++		if _, err := dbFile.ReadAt(data, offset); err != nil {
+ 			return fmt.Errorf("read database page %d: %w", pgno, err)
+ 		}
+ 		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, data); err != nil {
+@@ -2931,8 +2936,18 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
+ 
+ 	// TODO(ltx): Read database size from database header.
+ 
+-	fi, err := db.f.Stat()
++	// Open a private handle on the database rather than sharing db.f: this
++	// reader is drained by a goroutine that can outlive DB.Close, which nils
++	// db.f. The WAL below is opened the same way, for the same reason. The
++	// snapshot's consistency comes from pos holding chkMu, not from the handle.
++	dbFile, err := os.Open(db.Path())
++	if err != nil {
++		return nil, err
++	}
++
++	fi, err := dbFile.Stat()
+ 	if err != nil {
++		_ = dbFile.Close()
+ 		return nil, err
+ 	}
+ 	commit := uint32(fi.Size() / int64(pos.pageSize))
+@@ -2941,6 +2956,7 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
+ 	pr, pw := io.Pipe()
+ 	go func() {
+ 		defer pos.close()
++		defer dbFile.Close()
+ 
+ 		walFile, err := os.Open(db.WALPath())
+ 		if err != nil {
+@@ -3008,7 +3024,7 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
+ 			return
+ 		}
+ 
+-		if err := db.writeLTXFromDB(ctx, enc, walFile, commit, pageMap); err != nil {
++		if err := db.writeLTXFromDB(ctx, enc, dbFile, walFile, commit, pageMap); err != nil {
+ 			pw.CloseWithError(fmt.Errorf("write snapshot ltx: %w", err))
+ 			return
+ 		}
+diff --git a/ledger_2_test.go b/ledger_2_test.go
+new file mode 100644
+index 0000000..9a99eb5
+--- /dev/null
++++ b/ledger_2_test.go
+@@ -0,0 +1,123 @@
++package litestream
++
++import (
++	"context"
++	"database/sql"
++	"io"
++	"log/slog"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/superfly/ltx"
++	_ "modernc.org/sqlite"
++)
++
++// ledger2Client is a replica client that stores nothing. The test needs a
++// replica to open the database, and never reads it back.
++type ledger2Client struct{}
++
++func (ledger2Client) Type() string                    { return "ledger2" }
++func (ledger2Client) Init(context.Context) error      { return nil }
++func (ledger2Client) SetLogger(*slog.Logger)          {}
++func (ledger2Client) DeleteAll(context.Context) error { return nil }
++func (ledger2Client) DeleteLTXFiles(context.Context, []*ltx.FileInfo) error {
++	return nil
++}
++
++func (ledger2Client) LTXFiles(context.Context, int, ltx.TXID, bool) (ltx.FileIterator, error) {
++	return ltx.NewFileInfoSliceIterator(nil), nil
++}
++
++func (ledger2Client) OpenLTXFile(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
++	return nil, os.ErrNotExist
++}
++
++func (ledger2Client) WriteLTXFile(_ context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
++	n, err := io.Copy(io.Discard, r)
++	if err != nil {
++		return nil, err
++	}
++	return &ltx.FileInfo{Level: level, MinTXID: minTXID, MaxTXID: maxTXID, Size: n}, nil
++}
++
++// TestLedger2_SnapshotReaderSurvivesDBClose proves ledger row 2: a snapshot
++// reader that still streams pages holds its own handles, so the close of the
++// database handle does not break it.
++//
++// The uploader drains the reader, and in practice that is a compaction
++// goroutine that outlives the call that created the reader. When the reader
++// read pages off db.f, the close of db.f in DB.Close was a data race against
++// writeLTXFromDB, and the upload failed with "read database page N: invalid
++// argument".
++//
++// The test closes the handle as DB.Close does, and calls nothing else of
++// DB.Close: the rest of DB.Close waits for chkMu, which an undrained snapshot
++// reader holds.
++func TestLedger2_SnapshotReaderSurvivesDBClose(t *testing.T) {
++	ctx := context.Background()
++	dbPath := filepath.Join(t.TempDir(), "db")
++	db := NewDB(dbPath)
++	db.MonitorInterval = 0
++	db.Replica = NewReplicaWithClient(db, ledger2Client{})
++	db.Replica.MonitorEnabled = false
++	if err := db.Open(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = db.Close(context.Background()) })
++
++	sqldb, err := sql.Open("sqlite", dbPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = sqldb.Close() })
++
++	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal`); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)`); err != nil {
++		t.Fatal(err)
++	}
++	// The rows span many pages, so the drain below reads many pages.
++	for i := range 200 {
++		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, make([]byte, 2000)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := db.Sync(ctx); err != nil {
++		t.Fatal(err)
++	}
++
++	// The checkpoint moves the pages from the WAL into the database file.
++	// writeLTXFromDB takes a page from the WAL when the WAL holds it, so
++	// without the checkpoint the snapshot never reads the database file.
++	if err := db.checkpoint(ctx, CheckpointModeTruncate, &db.syncState); err != nil {
++		t.Fatal(err)
++	}
++	if err := db.Sync(ctx); err != nil {
++		t.Fatal(err)
++	}
++
++	_, r, err := db.SnapshotReader(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer r.Close()
++
++	// This is what DB.Close does to the handle, and nothing else.
++	db.mu.Lock()
++	f := db.f
++	db.f = nil
++	db.mu.Unlock()
++	if err := f.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	n, err := io.Copy(io.Discard, r)
++	if err != nil {
++		t.Fatalf("drain the snapshot after the close of the database handle: %v", err)
++	}
++	if n == 0 {
++		t.Fatal("the snapshot held no bytes")
++	}
++}
