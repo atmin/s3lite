@@ -32,16 +32,12 @@ cmd/s3lite/    The shell — the one binary. A REPL over Open, the returned
                and never leak into the library
 docs/          testing.md — the suites, their gates, local Docker quirks.
                litestream-fork.md — the patch ledger and its weekly sync.
-               notes/ — the evidence base: litestream/ltx source reading and
-               upstream findings the decisions here cite
-tasks/         The frontier — active/upcoming work; deleted once landed.
-               tasks/ideas/ holds candidates: worth doing, not yet scheduled
 ```
 
 ## Commit messages
 
 [Conventional Commits](https://www.conventionalcommits.org/). Scope is optional
-and reserved for what isn't the library itself — `fork`, `tasks`, `deps`.
+and reserved for what isn't the library itself — `fork`, `deps`.
 
 ```
 type: short imperative description
@@ -86,16 +82,3 @@ go test -tags=integration -race ./...    # + real MinIO via testcontainers (need
 every push and pull request, and gate the bot PR that moves the litestream pin.
 Podman/Colima socket quirks and the allocation benchmarks (`make bench`) are in
 [docs/testing.md](docs/testing.md).
-
-## Tasks
-
-`tasks/` is one file per intent-to-implement unit of work, **deleted once it
-lands** (git history is the record). Each file: `## Why`, `## What is true
-today`, `## Sketch`, `## Verify`. Keep `tasks/README.md` a one-line-per-item
-list of active work — never a changelog.
-
-`tasks/ideas/` is the rung below the frontier: worth capturing, not committed
-to. Lighter shape — `## The idea`, `## Why it's interesting`, `## Why it's
-parked`, `## If we ever pick this up` — and the parked section is the point.
-Promotion is a move up one level (`git mv tasks/ideas/x.md tasks/`); nothing in
-`ideas/` is implemented without it.

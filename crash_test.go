@@ -364,7 +364,7 @@ func TestCleanCloseAcrossProcessBoundary(t *testing.T) {
 }
 
 // runCrashReacquireScenario drives the consumer-observed crash-reacquire sequence
-// (tasks/crash-reacquire-rewind-repro.md) end-to-end across real process boundaries:
+// end-to-end across real process boundaries:
 //
 //  1. Child A (crash mode) inserts and replicates continuously; once a synced
 //     prefix exists the parent SIGKILLs it, leaving a genuinely dirty WAL, live

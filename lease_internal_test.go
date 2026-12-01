@@ -4043,7 +4043,7 @@ func TestFollowerReportsNoPromoteOutcome(t *testing.T) {
 }
 
 func TestOpenDirectTakeoverClearsStaleLitestreamState(t *testing.T) {
-	// Restore-stale-litestream-state (tasks/restore-stale-litestream-state.md): a
+	// Restore-stale-litestream-state: a
 	// returning ex-leader taking the Open-direct restore path must discard its OLD
 	// lineage's litestream position, not just the SQLite files. Here the crashed leader
 	// left a local L0 sitting SEVERAL txids AHEAD of the replica (WAL frames its monitor

@@ -18,7 +18,7 @@ import (
 )
 
 // TestCrashReacquireResumedTenureSurvivesRestoreS3 is the full-fidelity repro of
-// tasks/crash-reacquire-rewind-repro.md: a leased writer over real S3 semantics
+// the crash-reacquire rewind: a leased writer over real S3 semantics
 // (MinIO) is SIGKILLed with a dirty WAL and a lingering lease; the same machine
 // restarts it against the same LocalPath, where it retries Open until the TTL
 // expires and the direct acquire succeeds (INVARIANTS.md #9's Open-direct
