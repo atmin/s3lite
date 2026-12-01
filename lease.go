@@ -38,7 +38,8 @@ var errNonS3Backup = errors.New("s3lite: leasing requires an s3:// BackupTo")
 // newLeaser builds a tenureLeaser over an s3.Leaser whose lock object lives at
 // "<BackupTo path>/lock.json" on the same bucket as the replica, using the same S3
 // settings as replication. The base of the lock owner is owner, or <hostname>:<pid>
-// when owner is empty.
+// when owner is empty. newTenureLeaser wraps the client in a tenureClient, which
+// reports the lock that each acquire replaced.
 func newLeaser(ctx context.Context, s3cfg S3Config, backupURL string, ttl time.Duration, owner string, logger *slog.Logger) (litestream.Leaser, error) {
 	u, err := url.Parse(backupURL)
 	if err != nil {

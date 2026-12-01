@@ -43,17 +43,20 @@ func (fl *fakeLock) newLeaseLocked(gen int64, owner string, ttl time.Duration) *
 	return cloneLease(l)
 }
 
-func (fl *fakeLock) acquire(owner string, ttl time.Duration) (*litestream.Lease, error) {
+// acquire takes the lock for owner. It also reports the replaced owner, as tenureClient
+// does: the owner of the lock that the acquire replaced, and whether a lock existed.
+func (fl *fakeLock) acquire(owner string, ttl time.Duration) (_ *litestream.Lease, replaced string, existed bool, _ error) {
 	fl.mu.Lock()
 	defer fl.mu.Unlock()
 	if fl.lease != nil && !fl.lease.IsExpired() {
-		return nil, &litestream.LeaseExistsError{Owner: fl.lease.Owner, ExpiresAt: fl.lease.ExpiresAt}
+		return nil, "", false, &litestream.LeaseExistsError{Owner: fl.lease.Owner, ExpiresAt: fl.lease.ExpiresAt}
 	}
 	gen := int64(1)
 	if fl.lease != nil {
 		gen = fl.lease.Generation + 1
+		replaced, existed = fl.lease.Owner, true
 	}
-	return fl.newLeaseLocked(gen, owner, ttl), nil
+	return fl.newLeaseLocked(gen, owner, ttl), replaced, existed, nil
 }
 
 func (fl *fakeLock) renew(prev *litestream.Lease, owner string, ttl time.Duration) (*litestream.Lease, error) {
@@ -121,9 +124,12 @@ func cloneLease(l *litestream.Lease) *litestream.Lease {
 type fakeLeaser struct {
 	lock *fakeLock
 	base string // the base of the lock owner, as in tenureLeaser
-	// owner is the lock owner of the last acquire, which its renewals write again. Only
-	// AcquireLease writes it, as in tenureLeaser.
+	// owner is the lock owner of the last acquire, which its renewals write again.
+	// replaced and existed are the report of the last successful acquire. Only
+	// AcquireLease writes the three, as in tenureLeaser.
 	owner        string
+	replaced     string
+	existed      bool
 	ttl          time.Duration
 	acquireN     atomic.Int64 // number of AcquireLease attempts that reached the lock
 	renewN       atomic.Int64 // number of RenewLease attempts that reached the leaser
@@ -148,8 +154,16 @@ func (f *fakeLeaser) AcquireLease(ctx context.Context) (*litestream.Lease, error
 		return nil, err
 	}
 	f.owner = owner
-	return f.lock.acquire(f.owner, f.ttl)
+	lease, replaced, existed, err := f.lock.acquire(f.owner, f.ttl)
+	if err != nil {
+		return nil, err
+	}
+	f.replaced, f.existed = replaced, existed
+	return lease, nil
 }
+
+// replacedOwner reports the lock owner that the last successful acquire replaced.
+func (f *fakeLeaser) replacedOwner() (string, bool) { return f.replaced, f.existed }
 func (f *fakeLeaser) RenewLease(ctx context.Context, l *litestream.Lease) (*litestream.Lease, error) {
 	f.renewN.Add(1)
 	if f.renewBlocks.Load() {
@@ -6006,4 +6020,51 @@ func TestLockOwnerOfEncryptedInstanceIsOpaque(t *testing.T) {
 			assertLockOwner(t, owner, db.cfg.Owner)
 		})
 	}
+}
+
+func TestFakeLeaserReportsReplacedOwner(t *testing.T) {
+	// The fake leaser reports the replaced owner as tenureLeaser does: the owner of the
+	// lock that its last successful acquire replaced, and none when the acquire created
+	// the lock.
+	ctx := context.Background()
+	lock := &fakeLock{}
+	a := &fakeLeaser{lock: lock, base: "a", ttl: time.Minute}
+	b := &fakeLeaser{lock: lock, base: "b", ttl: time.Minute}
+	assertReplaced := func(t *testing.T, l *fakeLeaser, wantOwner string, wantExisted bool) {
+		t.Helper()
+		if owner, existed := l.replacedOwner(); owner != wantOwner || existed != wantExisted {
+			t.Fatalf("replacedOwner = (%q, %v), want (%q, %v)", owner, existed, wantOwner, wantExisted)
+		}
+	}
+
+	first, err := a.AcquireLease(ctx) // creates the lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertReplaced(t, a, "", false)
+
+	if _, err := b.AcquireLease(ctx); err == nil {
+		t.Fatal("test setup: b must not acquire a held lock")
+	}
+	lock.expire()
+	second, err := b.AcquireLease(ctx) // replaces the expired lock of a
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertReplaced(t, b, first.Owner, true)
+
+	if err := b.ReleaseLease(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AcquireLease(ctx); err != nil { // creates the lock again
+		t.Fatal(err)
+	}
+	assertReplaced(t, a, "", false)
+
+	lock.steal("thief", time.Minute)
+	lock.expire()
+	if _, err := b.AcquireLease(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertReplaced(t, b, "thief", true)
 }
