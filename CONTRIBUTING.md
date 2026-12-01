@@ -30,6 +30,11 @@ cmd/s3lite/    The shell — the one binary. A REPL over Open, the returned
                *sql.DB and Close: packaging, not architecture, so its contracts
                (refresh cadence, transaction suppression, idle yield) live here
                and never leak into the library
+internal/litestream/
+               The copy of four litestream packages at an upstream tag, with
+               the patch files in patches/. Only the script below changes it
+scripts/       vendor-litestream.sh — rebuilds internal/litestream/ from an
+               upstream tag and the patch files, or checks it with --check
 docs/          testing.md — the suites, their gates, local Docker quirks.
                litestream-fork.md — the patch ledger and its weekly sync.
 ```
