@@ -279,11 +279,12 @@ func (s *Store) Open(ctx context.Context) error {
 }
 
 func (s *Store) Close(ctx context.Context) (err error) {
-	// Stop the compaction, snapshot & retention monitors before closing the
-	// databases so no snapshot is still reading a database's file handle.
-	s.cancel()
-	s.wg.Wait()
-
+	// Close the databases before stopping the monitors. The start of a database
+	// can hold its lock while it waits on the replica, and a monitor that waits
+	// for that lock does not see the store context end. Only DB.Close ends that
+	// wait, so stopping the monitors first would make Close wait without bound.
+	// A snapshot that a monitor still reads holds its own file handles, so the
+	// close of a database does not break it.
 	s.mu.Lock()
 	dbs := slices.Clone(s.dbs)
 	s.mu.Unlock()
@@ -299,6 +300,10 @@ func (s *Store) Close(ctx context.Context) (err error) {
 			}
 		}
 	}
+
+	// Cancel and wait for background tasks to complete.
+	s.cancel()
+	s.wg.Wait()
 
 	return err
 }

@@ -47,16 +47,16 @@ the format of `git diff`, with paths relative to `internal/litestream/`.
 | 1 | `0001-ltx-timestamp.patch` | `TestLedger1_WriteLTXFile_LTXTimestamp`, in `file/` and in `s3/` | Every backend records the timestamp of the LTX header as object metadata, and reads it by a peek into the upload stream. A body that encrypts the bytes cannot be peeked. The patch adds the optional interface `litestream.LTXTimestamper`: a body that implements it supplies the timestamp, and the backend uploads the body unchanged. Client-side encryption (`encryptclient.go`) depends on it. |
 | 2 | `0002-snapshot-reader.patch` | `TestLedger2_SnapshotReaderSurvivesDBClose` | `DB.snapshotReader` read pages off `db.f` from a goroutine that outlives its caller, in practice a compaction upload. `DB.Close` sets `db.f` to nil, so a snapshot that was still streaming raced that write and failed with `read database page N: invalid argument`. s3lite starts such a snapshot at each `Open`, and a prompt `Close` overlaps it. The patch gives the snapshot reader its own handle on the database file, as it already had for the WAL. |
 | 3 | `0003-restore-progress.patch` | `TestLedger3_RestoreOnProgress`, `TestLedger3_RestoreOnProgressReportsPlanFirst`, `TestLedger3_RestoreOnProgressStartsAgainOnRetry` | `Replica.Restore` reports only success or failure, so a caller cannot tell a slow restore from a stalled one. The patch adds `RestoreOptions.OnProgress`, which reports `(0, total)` when the plan is known, then the running count of bytes after each read. A restore whose plan loses a file to a compaction starts again with a new plan, and the callback then reports `(0, total)` of the new plan. `Config.OnRestoreProgress` depends on it. |
+| 4 | `0004-shutdown-order.patch` | `TestLedger4_StoreCloseBoundedWhileDBStartStalls` | Upstream `v0.5.18` makes `Store.Close` stop its monitors before it closes the databases. The start of a database holds the lock of the database while it lists the replica, and a monitor that waits for that lock does not see the end of the store context. Only `DB.Close` ends the listing, so against a replica that does not answer, `Close` waits without bound. That breaks the bound of `ShutdownSyncTimeout` (`INVARIANTS.md` § 4). The patch restores the order of `v0.5.16`: databases first, then monitors. |
 
 Patch 1 changes nothing for a body that does not implement the interface: such a body
 takes the peek path as before. The callers inside litestream pass an `*os.File`, an
 `io.PipeReader` or the snapshot reader, and none of them implement it.
 
-Patch 2 does not change the order of the shutdown. A `Store.Close` that stops its
-monitors before it closes the databases waits on background work, which may retry
-against a replica that does not answer. That breaks the bound of
-`ShutdownSyncTimeout`. `TestCloseBoundedOnUnreachableReplica` catches it, but only
-under load.
+Patches 2 and 4 work together. Upstream stops the monitors first so that no
+snapshot reads the file handle of a closed database. Patch 2 gives the snapshot reader
+its own handles, so patch 4 can close the databases first without that race. Patch 2
+does not touch `store.go`, and patch 4 does not touch `db.go`.
 
 Run the ledger tests:
 
@@ -124,4 +124,6 @@ remove the notes that depend on the patch:
 
 - row 1: the encryption notes in `README.md` and `INVARIANTS.md` § 11, and the comment
   on `LTXTimestamper` in `encryptclient.go` and `encrypt.go`;
+- row 2: drop it only together with row 4, or only when upstream gives the snapshot
+  reader its own handles, because row 4 relies on it;
 - row 3: the note on `Config.OnRestoreProgress` in `s3lite.go` and in `README.md`.
