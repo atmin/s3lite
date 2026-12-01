@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benbjohnson/litestream"
-	"github.com/benbjohnson/litestream/file"
-	lss3 "github.com/benbjohnson/litestream/s3"
+	"github.com/atmin/s3lite/internal/litestream"
+	"github.com/atmin/s3lite/internal/litestream/file"
+	lss3 "github.com/atmin/s3lite/internal/litestream/s3"
 	"github.com/superfly/ltx"
 )
 
@@ -426,12 +426,12 @@ func restoreDB(ctx context.Context, cfg replicaConfig, rawURL, destPath string, 
 }
 
 // restoreProgressReporter turns litestream's raw progress samples into the
-// contract Config.OnRestoreProgress documents: serialized, never regressing, and
-// ending a successful restore at (total, total). litestream fires from whichever
-// goroutine performed the read and its samples may arrive out of order, and both
-// consumers of this callback — a progress bar and a stall watchdog — would
-// otherwise have to absorb that separately. A nil callback yields a nil reporter,
-// so nothing is installed on the restore options at all.
+// contract Config.OnRestoreProgress documents: serialized, never regressing within
+// one restore plan, and ending a successful restore at (total, total). litestream
+// fires from whichever goroutine performed the read and its samples may arrive out
+// of order, and both consumers of this callback — a progress bar and a stall
+// watchdog — would otherwise have to absorb that separately. A nil callback yields
+// a nil reporter, so nothing is installed on the restore options at all.
 type restoreProgressReporter struct {
 	fn      func(applied, total int64)
 	mu      sync.Mutex
@@ -449,10 +449,15 @@ func newRestoreProgressReporter(fn func(applied, total int64)) *restoreProgressR
 // sample forwards one litestream sample, dropping any that regresses — the sole
 // evidence of a stall is the count standing still, so a sample that went
 // backwards would read as progress undone rather than as no progress.
+//
+// A sample of zero bytes applied is the exception. litestream reports (0, total)
+// only when a restore plan starts, and a restore whose plan loses a file to a
+// compaction starts again with a new plan. So that sample starts the count again,
+// with the total of the new plan.
 func (p *restoreProgressReporter) sample(applied, total int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if applied < p.applied {
+	if applied < p.applied && applied != 0 {
 		return
 	}
 	p.applied, p.total = applied, total

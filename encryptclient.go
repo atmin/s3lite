@@ -9,7 +9,7 @@ import (
 	"io"
 	"log/slog"
 
-	"github.com/benbjohnson/litestream"
+	"github.com/atmin/s3lite/internal/litestream"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/superfly/ltx"
 )
@@ -80,8 +80,8 @@ func (c *encryptedClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo)
 // The body handed to the inner client implements litestream.LTXTimestamper: every
 // backend records the LTX header's timestamp as object metadata (timestamp-based
 // restore and retention read it back) and normally peeks it out of the upload
-// stream, which ciphertext cannot supply. That hook is the fork's second carried
-// patch — see docs/litestream-fork.md.
+// stream, which ciphertext cannot supply. That hook is ledger row 1 of the copy of
+// litestream — see docs/litestream-vendor.md.
 func (c *encryptedClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
 	sealer, err := newSealingReader(c.key, level, minTXID, maxTXID, r)
 	if err != nil {

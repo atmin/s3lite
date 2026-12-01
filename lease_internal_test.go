@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benbjohnson/litestream"
-	"github.com/benbjohnson/litestream/file"
+	"github.com/atmin/s3lite/internal/litestream"
+	"github.com/atmin/s3lite/internal/litestream/file"
 	"github.com/superfly/ltx"
 	"modernc.org/sqlite"
 )

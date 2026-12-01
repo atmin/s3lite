@@ -13,10 +13,10 @@ import (
 	"time"
 
 	"github.com/atmin/s3lite"
+	"github.com/atmin/s3lite/internal/litestream"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	s3sdk "github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/benbjohnson/litestream"
 	tcminio "github.com/testcontainers/testcontainers-go/modules/minio"
 )
 

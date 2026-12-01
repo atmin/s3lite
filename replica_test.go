@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/benbjohnson/litestream"
-	lss3 "github.com/benbjohnson/litestream/s3"
+	"github.com/atmin/s3lite/internal/litestream"
+	lss3 "github.com/atmin/s3lite/internal/litestream/s3"
 	"github.com/superfly/ltx"
 )
 

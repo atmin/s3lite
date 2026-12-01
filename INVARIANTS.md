@@ -61,7 +61,7 @@ replication, and then it opens the writable handle and runs the migrations. Afte
 step it checks the keeper. When the keeper is not live, the entry stops the replication
 that it started, with no final sync, and sets the handle read-only, as a demotion does.
 It then releases the newest lease: the result of the last renewal that succeeded. `Open`
-returns an error that wraps `litestream.ErrLeaseNotHeld`, in every role. A promotion
+returns an error that wraps `s3lite.ErrLeaseNotHeld`, in every role. A promotion
 leaves a read-only follower and returns the same error. An entry that the caller or
 `Close` cancels returns the error of the context, or `ErrClosed`, instead.
 
@@ -154,8 +154,7 @@ read path. It does not re-download the whole snapshot each tick. A refresh whose
 advance *fails* leaves the follower serving its current state: the advance runs before
 (and outside) the swap, and the publish copies into a temp before touching the live
 files, so a failure never destroys the live database. Promotion and `Open` remain full
-rebuilds by design. (The incremental path relies on a litestream fork; see
-`docs/litestream-fork.md`.)
+rebuilds by design.
 
 The same refresh is available **synchronously**: `(*DB).Refresh` publishes the replica's
 latest state now and reports whether anything advanced, so a consumer can force freshness
@@ -589,13 +588,14 @@ unchanged. Encryption does not disturb the lifecycle:
 invariants 1, 2, 5 and 7 hold through encrypted handoffs, promote restores and the final
 restore. Over real object storage under the `integration` tag:
 `TestEncryptedReplicaRoundTripS3` (the bucket holds only ciphertext; the
-`litestream-timestamp` metadata the fork's second patch preserves is present and real;
+`litestream-timestamp` metadata that ledger row 1 of the copy of litestream preserves
+is present and real;
 wrong and absent keys are typed) and `TestEncryptedLeaseHandoffS3` (two encrypted
 instances hand the writer role back and forth over one real lease, and `lock.json` stays
 plaintext but carries no hostname).
 
-(Encryption relies on the second patch in the litestream fork; see
-`docs/litestream-fork.md`.)
+(Encryption relies on ledger row 1 of the copy of litestream; see
+`docs/litestream-vendor.md`.)
 
 ---
 

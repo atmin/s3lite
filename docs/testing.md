@@ -4,10 +4,7 @@ The default `go test ./...` suite uses `file://` replicas only and needs no
 external services.
 
 Both suites run in CI (test + integration) on every push to `master` and every
-pull request — see [.github/workflows/ci.yml](../.github/workflows/ci.yml). They also
-gate the bot PR that moves the litestream pin
-([.github/workflows/litestream-pin.yml](../.github/workflows/litestream-pin.yml)); see
-[litestream-fork.md](litestream-fork.md).
+pull request — see [.github/workflows/ci.yml](../.github/workflows/ci.yml).
 
 Both cover the shell (`cmd/s3lite`) too, on the same `./...`. Its cadence,
 transaction, lifecycle and dot-command rules are pinned in the default suite against

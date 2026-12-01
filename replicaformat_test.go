@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/benbjohnson/litestream"
+	"github.com/atmin/s3lite/internal/litestream"
 	"github.com/superfly/ltx"
 )
 

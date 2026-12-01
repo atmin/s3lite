@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -599,6 +603,63 @@ func TestRestoreSkippedWhenLocalExists(t *testing.T) {
 	}
 	if string(content) != "marker" {
 		t.Fatal("restore clobbered existing local file")
+	}
+}
+
+func TestOpenRefusedLeaseIsLeaseExistsError(t *testing.T) {
+	// A caller outside the module cannot import the copy of litestream, so the
+	// error of a refused Open must be nameable as an s3lite type. The fake bucket is
+	// empty, and its lock.json holds a live lease of another owner.
+	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	bucket := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/lock.json"):
+			body, err := json.Marshal(map[string]any{"generation": 1, "expires_at": expires, "owner": "other"})
+			if err != nil {
+				t.Error(err)
+			}
+			w.Header().Set("ETag", `"held"`)
+			_, _ = w.Write(body)
+		case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>` +
+				`<ListBucketResult><Name>bucket</Name><IsTruncated>false</IsTruncated></ListBucketResult>`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotImplemented)
+		}
+	}))
+	defer bucket.Close()
+
+	db, err := s3lite.Open(context.Background(), s3lite.Config{
+		LocalPath: filepath.Join(t.TempDir(), "writer.sqlite3"),
+		BackupTo:  "s3://bucket/db",
+		S3: s3lite.S3Config{
+			Endpoint: bucket.URL, Region: "us-east-1",
+			AccessKeyID: "access-key", SecretAccessKey: "secret-key",
+		},
+		Role:   s3lite.RoleWriter,
+		Logger: slog.New(slog.DiscardHandler),
+	})
+	if err == nil {
+		db.Close()
+		t.Fatal("Open took a lease that another owner holds")
+	}
+	var held *s3lite.LeaseExistsError
+	if !errors.As(err, &held) {
+		t.Fatalf("Open = %v, want a *s3lite.LeaseExistsError", err)
+	}
+	if held.Owner != "other" || !held.ExpiresAt.Equal(expires) {
+		t.Fatalf("LeaseExistsError = %+v, want the owner other until %v", held, expires)
+	}
+
+	// The other names of the lease are s3lite names too. A refused lease is not a
+	// lost one.
+	if errors.Is(err, s3lite.ErrLeaseNotHeld) {
+		t.Fatalf("Open = %v, which wraps ErrLeaseNotHeld", err)
+	}
+	if lease := (s3lite.Lease{Owner: held.Owner, ExpiresAt: held.ExpiresAt}); lease.IsExpired() {
+		t.Fatal("the held lease reads as expired")
 	}
 }
 

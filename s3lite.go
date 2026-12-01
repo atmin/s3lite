@@ -14,10 +14,23 @@ import (
 	"sync"
 	"time"
 
-	"github.com/benbjohnson/litestream"
+	"github.com/atmin/s3lite/internal/litestream"
 	"github.com/superfly/ltx"
 	_ "modernc.org/sqlite"
 )
+
+// LeaseExistsError is the error of Open for RoleWriter when another instance holds
+// the lease. Owner names the holder, and ExpiresAt is the end of its lease unless
+// the holder renews it. Find it with errors.As.
+type LeaseExistsError = litestream.LeaseExistsError
+
+// Lease is the lease on lock.json that a writer holds: its generation, its owner
+// and its expiry time.
+type Lease = litestream.Lease
+
+// ErrLeaseNotHeld is wrapped by the error of a writer entry whose lease renewal
+// failed, in Open and in a promotion, in every role. Find it with errors.Is.
+var ErrLeaseNotHeld = litestream.ErrLeaseNotHeld
 
 // Config holds the options for Open.
 type Config struct {
@@ -93,13 +106,16 @@ type Config struct {
 	// without also killing slow-but-healthy restores.
 	//
 	// The first call reports (0, total) as soon as the plan is known, applied never
-	// regresses, and the last call of a successful restore is (total, total). Calls
-	// are serialized, so the callback needs no locking of its own — but it runs
-	// inline with the download, once per read chunk, so it must be cheap: sample it,
-	// do not redraw or log per call. A restore with nothing to fetch (an empty
-	// replica) never calls it at all.
+	// regresses within a plan, and the last call of a successful restore is (total,
+	// total). A compaction can delete a file of the plan while the restore reads it.
+	// The restore then starts again with a new plan, and the callback reports (0,
+	// total) of the new plan and counts again from zero. Calls are serialized, so the
+	// callback needs no locking of its own — but it runs inline with the download,
+	// once per read chunk, so it must be cheap: sample it, do not redraw or log per
+	// call. A restore with nothing to fetch (an empty replica) never calls it at all.
 	//
-	// Depends on the litestream fork — see docs/litestream-fork.md, row 4.
+	// It relies on ledger row 3 of the copy of litestream; see
+	// docs/litestream-vendor.md.
 	OnRestoreProgress func(applied, total int64)
 
 	// ShutdownSyncTimeout bounds the final durable flush performed by Close on a
@@ -121,7 +137,7 @@ type Config struct {
 	//   RoleAuto     — try to acquire; become writer on success, follower on
 	//                  contention. The default, and the mode a serverless consumer
 	//                  wants. With no s3:// BackupTo it degrades to the sole writer.
-	//   RoleWriter   — acquire the lease or fail Open with *litestream.LeaseExistsError.
+	//   RoleWriter   — acquire the lease or fail Open with *LeaseExistsError.
 	//   RoleFollower — never replicate; open read-only and serve the restored
 	//                  snapshot; promote to writer if the lease becomes free.
 	//
@@ -386,9 +402,9 @@ type DB struct {
 // With an s3:// BackupTo the instance first coordinates via the lease (see
 // Config.Role): a writer replicates and runs Migrations as above; a follower opens
 // read-only, skips replication and Migrations, and serves the restored snapshot.
-// Open returns *litestream.LeaseExistsError for RoleWriter when the lease is held. A
-// writer entry renews its lease from the acquire on. When that renewal fails, Open
-// returns an error that wraps litestream.ErrLeaseNotHeld, in every role.
+// Open returns *LeaseExistsError for RoleWriter when the lease is held. A writer
+// entry renews its lease from the acquire on. When that renewal fails, Open returns
+// an error that wraps ErrLeaseNotHeld, in every role.
 //
 // Call Close when done to flush replication, release the lease, and free
 // resources.
@@ -569,7 +585,7 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 		//
 		// A keeper renews the lease from here until the handoff, so a slow restore, a slow
 		// start of replication or a slow migration cannot outlive LeaseTTL. A lost lease
-		// fails Open in every role, with an error that wraps litestream.ErrLeaseNotHeld.
+		// fails Open in every role, with an error that wraps ErrLeaseNotHeld.
 		k := db.startLeaseKeeper(ctx, lease)
 		restored := !localExisted
 		if db.openDirectNeedsRestore(k.ctx, lease) {

@@ -131,7 +131,7 @@ Roles:
   serverless consumer wants: safe rolling deploys (handoff by lease), writer
   failover, and read scaling, all by construction. With no `s3://` replica (an
   unreplicated or `file://` DB) it degrades to the sole writer.
-- **`RoleWriter`** — acquire the lease or fail `Open` with `*litestream.LeaseExistsError`.
+- **`RoleWriter`** — acquire the lease or fail `Open` with `*s3lite.LeaseExistsError`.
 - **`RoleFollower`** — open read-only, never replicate; promote to writer if the
   lease becomes free.
 
@@ -146,7 +146,7 @@ of replication or a migration inside `Open` or a promotion can take longer than
 `LeaseTTL`. When a renewal fails before `Open` or a promotion ends, the instance stops
 replicating once its current step returns: `Open` fails in every role, and a promotion
 leaves a read-only follower. Both return an error that wraps
-`litestream.ErrLeaseNotHeld` (INVARIANTS.md #2). A promotion that its context or `Close`
+`s3lite.ErrLeaseNotHeld` (INVARIANTS.md #2). A promotion that its context or `Close`
 ends returns the error of the context, or `ErrClosed`.
 `RoleAuto` does not fall back to a follower then; a later `Open` can. `Close` releases
 the lease so a successor takes over at once instead of waiting out the TTL.
@@ -257,9 +257,6 @@ if _, err := db.Refresh(ctx); err != nil {
 }
 row := database.QueryRowContext(ctx, "SELECT ...")
 ```
-
-> The incremental refresh depends on a small litestream fork (a follow-mode
-> resume fix); see [docs/litestream-fork.md](docs/litestream-fork.md).
 
 The embedded `*sql.DB` is **stable for the life of the instance** — it is created
 once and never reassigned, even across promote/demote. Take it once
@@ -390,9 +387,9 @@ size is under-reported by its would-be framing overhead, which slightly weakens
 litestream's premature-EOF *recovery* on that object (a truncated read then surfaces as
 a decode error instead of being retried; it is never silently short).
 
-> Encryption depends on the second patch in the litestream fork — the backend needs to
-> accept the LTX timestamp from the caller, because ciphertext cannot be peeked for an
-> LTX header. See [docs/litestream-fork.md](docs/litestream-fork.md).
+> Encryption depends on ledger row 1 of the copy of litestream in s3lite — the backend
+> needs to accept the LTX timestamp from the caller, because ciphertext cannot be peeked
+> for an LTX header. See [docs/litestream-vendor.md](docs/litestream-vendor.md).
 
 ## The `s3lite` shell
 
@@ -464,8 +461,10 @@ one part that reads the environment directly: its S3 flags fall back to
   For a live percentage rather than a phase, set `Config.OnRestoreProgress`: it reports
   bytes fetched against the restore plan's total on those same paths, which is also what
   tells a *stalled* restore (the count stops) from a slow one (it keeps moving) — a
-  distinction no deadline can draw without also killing slow-but-healthy restores. It
-  depends on the litestream fork; see [docs/litestream-fork.md](docs/litestream-fork.md).
+  distinction no deadline can draw without also killing slow-but-healthy restores. A
+  restore that loses a file of its plan to a compaction starts again with a new plan,
+  and the count starts again from zero. It relies on ledger row 3 of the copy of
+  litestream; see [docs/litestream-vendor.md](docs/litestream-vendor.md).
 - Followers serve their Open-time snapshot and only refresh on promotion unless
   `FollowerRefreshInterval` is set, which gives bounded-staleness near-live reads by
   periodically applying only the LTX committed since the follower's position
@@ -519,5 +518,6 @@ Read it if you are deciding whether to trust s3lite with your data.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) is the entry point for working on s3lite — the
 repo layout, the commit convention, and the gate every change passes. The suites
-are in [docs/testing.md](docs/testing.md); the litestream fork s3lite pins is a
-patch ledger in [docs/litestream-fork.md](docs/litestream-fork.md).
+are in [docs/testing.md](docs/testing.md). s3lite holds a patched copy of litestream in
+`internal/litestream/`; [docs/litestream-vendor.md](docs/litestream-vendor.md) holds its
+patch ledger and how to move it to a new upstream tag.

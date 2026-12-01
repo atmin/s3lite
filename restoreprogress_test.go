@@ -9,6 +9,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/superfly/ltx"
+
+	"github.com/atmin/s3lite/internal/litestream"
+	"github.com/atmin/s3lite/internal/litestream/file"
 )
 
 // progressRecorder collects the samples a restore reports. The callback runs on
@@ -191,12 +196,126 @@ func TestTakeoverPromoteReportsRestoreProgress(t *testing.T) {
 	assertProgressContract(t, rec.snapshot())
 }
 
+func TestRestoreProgressStartsAgainOnRetry(t *testing.T) {
+	// A compaction can delete the files of a restore plan while the restore reads
+	// them. litestream then starts the restore again with a new plan, and reports
+	// (0, total) of that plan before it counts again. The callback passes the new
+	// count on: dropping it as a regression would freeze the bar, and a stall
+	// watchdog would read the frozen count as a stall.
+	ctx := context.Background()
+	dir := t.TempDir()
+	replicaURL := "file://" + dir
+	w, err := Open(ctx, Config{
+		LocalPath:  filepath.Join(t.TempDir(), "writer.sqlite3"),
+		BackupTo:   replicaURL,
+		Migrations: []string{itemsSchema},
+		Logger:     discardLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"one", "two", "three"} {
+		if _, err := w.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, name); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	client := file.NewReplicaClient(dir)
+	itr, err := client.LTXFiles(ctx, 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l0, err := ltx.SliceFileIterator(itr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(l0) < 2 {
+		t.Fatalf("the replica holds %d level-0 files, want a plan of several files", len(l0))
+	}
+
+	// compact merges the level-0 files into one level-1 file, and deletes them
+	// under the restore. A file that a restore holds open ends at once, and its
+	// reopen finds no file.
+	compact := func() {
+		if _, err := litestream.NewCompactor(client, discardLogger()).Compact(ctx, 1); err != nil {
+			t.Errorf("compact: %v", err)
+			return
+		}
+		for _, info := range l0 {
+			path := client.LTXFilePath(0, info.MinTXID, info.MaxTXID)
+			if err := os.Truncate(path, 0); err != nil {
+				t.Errorf("truncate: %v", err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Errorf("remove: %v", err)
+			}
+		}
+	}
+
+	rec := &progressRecorder{}
+	var once sync.Once
+	db, err := Open(ctx, Config{
+		LocalPath:   filepath.Join(t.TempDir(), "cold.sqlite3"),
+		RestoreFrom: replicaURL,
+		Logger:      discardLogger(),
+		OnRestoreProgress: func(applied, total int64) {
+			rec.record(applied, total)
+			if applied > 0 {
+				once.Do(compact)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM items`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 3 {
+		t.Fatalf("the restore after the retry holds %d rows, want 3", count)
+	}
+
+	samples := rec.snapshot()
+	restart := -1
+	for i := 1; i < len(samples); i++ {
+		if samples[i][0] == 0 {
+			restart = i
+			break
+		}
+	}
+	if restart < 0 {
+		t.Fatalf("no sample starts the count again: %v", samples)
+	}
+	first, second := samples[0][1], samples[restart][1]
+	if second >= first {
+		t.Fatalf("the second plan has the total %d, want less than the %d of the first plan", second, first)
+	}
+	if samples[restart-1][0] == 0 {
+		t.Fatalf("the first attempt counted no bytes before the retry: %v", samples[:restart])
+	}
+	for i := 1; i < restart; i++ {
+		if samples[i][1] != first || samples[i][0] < samples[i-1][0] {
+			t.Fatalf("sample %d of the first attempt = %v after %v", i, samples[i], samples[i-1])
+		}
+	}
+	assertProgressContract(t, samples[restart:])
+}
+
 func TestRestoreProgressReporterAbsorbsConcurrentSamples(t *testing.T) {
 	// litestream counts bytes atomically but fires from whichever goroutine did the
 	// read, so two samples can arrive out of order. s3lite absorbs that once, here,
 	// rather than making a progress bar and a stall watchdog each handle it.
 	//
-	// The concurrency is exercised directly because litestream v0.5.16 drains a
+	// The concurrency is exercised directly because the copy of litestream drains a
 	// restore plan from a single compactor goroutine — RestoreOptions.Parallelism is
 	// no longer wired into the LTX restore path — so no restore this package can
 	// drive would reach the interleaving the callback contract has to survive.

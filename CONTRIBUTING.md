@@ -36,13 +36,14 @@ internal/litestream/
 scripts/       vendor-litestream.sh — rebuilds internal/litestream/ from an
                upstream tag and the patch files, or checks it with --check
 docs/          testing.md — the suites, their gates, local Docker quirks.
-               litestream-fork.md — the patch ledger and its weekly sync.
+               litestream-vendor.md — the copy of litestream, its patch
+               ledger, and its move to a new upstream tag.
 ```
 
 ## Commit messages
 
 [Conventional Commits](https://www.conventionalcommits.org/). Scope is optional
-and reserved for what isn't the library itself — `fork`, `deps`.
+and reserved for what isn't the library itself — `litestream`, `deps`.
 
 ```
 type: short imperative description
@@ -84,6 +85,6 @@ go test -tags=integration -race ./...    # + real MinIO via testcontainers (need
 ```
 
 `make fmt vet test test-integration` wraps all four. Both suites run in CI on
-every push and pull request, and gate the bot PR that moves the litestream pin.
+every push and pull request.
 Podman/Colima socket quirks and the allocation benchmarks (`make bench`) are in
 [docs/testing.md](docs/testing.md).

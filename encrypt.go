@@ -278,10 +278,10 @@ func encPlaintextSize(ctSize int64, frameSize int) (int64, error) {
 // is the body handed to the inner client's WriteLTXFile and works in constant
 // memory: one frame in flight, whatever the database size.
 //
-// It implements litestream.LTXTimestamper, which is the whole reason the fork
-// carries its second patch: every backend otherwise peeks the LTX header out of
-// the upload stream to record the object's metadata timestamp, and ciphertext
-// cannot be peeked. See docs/litestream-fork.md.
+// It implements litestream.LTXTimestamper, which is the whole reason for ledger
+// row 1 of the copy of litestream: every backend otherwise peeks the LTX header out
+// of the upload stream to record the object's metadata timestamp, and ciphertext
+// cannot be peeked. See docs/litestream-vendor.md.
 type sealingReader struct {
 	src       *bufio.Reader
 	aead      cipher.AEAD

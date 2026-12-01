@@ -141,11 +141,11 @@ func TestEncryptedReplicaRoundTripS3(t *testing.T) {
 		t.Fatalf("bucket holds only %d bytes; the payload should span several frames", totalBytes)
 	}
 
-	// The metadata timestamp the fork's second patch preserves must be present and
-	// real. It is what timestamp-based restore and retention read back — retention
-	// deletes by it — and it is the one thing a pure decorator could not have supplied,
-	// because ciphertext cannot be peeked for an LTX header. A regressed hook would
-	// leave it absent or at the zero time, so assert it lands in this run's window.
+	// The metadata timestamp that ledger row 1 of the copy of litestream preserves must
+	// be present and real. It is what timestamp-based restore and retention read back —
+	// retention deletes by it — and it is the one thing a pure decorator could not have
+	// supplied, because ciphertext cannot be peeked for an LTX header. A regressed hook
+	// would leave it absent or at the zero time, so assert it lands in this run's window.
 	// (Retention's own behaviour under encryption is pinned in the default suite by
 	// TestEncryptedReplicaRetentionExpiresSuperseded.)
 	for name := range objects {
