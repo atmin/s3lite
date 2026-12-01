@@ -603,19 +603,42 @@ func (db *DB) isClosing() bool {
 	return db.closed
 }
 
-// seedRefreshPos records the replica position a follower restored to at Open, so the
-// first refresh is a no-op unless the replica has since advanced. Called once during
-// Open (before the loop starts) for every leased follower, not only those with a
-// FollowerRefreshInterval: Refresh is a synchronous pull with no cadence behind it, and
-// an unseeded position would make its first call re-fetch what Open just restored.
-// Best-effort — a probe failure just means that first refresh is redundant.
-func (db *DB) seedRefreshPos(ctx context.Context) {
+// seedRefreshPos records the replica position that a follower's local file holds, so
+// the first refresh fetches exactly what the file lacks. Open calls it once for every
+// leased follower, before the loop starts, and passes whether the local file existed
+// before Open. Refresh is a synchronous pull with no cadence behind it, so every
+// follower needs the seed, not only one with a FollowerRefreshInterval.
+//
+// The seed comes from the first source that applies:
+//   - The position sidecar, for a file that Open restored or that a refresh published.
+//   - For a reopened file, the clean marker: a former leader synced to it and wrote
+//     nothing after it.
+//   - For a reopened file with a lease generation and no marker, the latest replica
+//     position. This is a crashed former leader whose file may hold an unshipped tail,
+//     and a refresh over an unchanged replica must keep that tail for the next writer
+//     entry. A failed probe leaves 0.
+//   - Otherwise 0, so the first refresh fetches. Such a file has no proof of its position.
+func (db *DB) seedRefreshPos(ctx context.Context, localExisted bool) {
 	if db.leaser == nil {
+		return
+	}
+	if pos, ok := readCleanShutdown(db.replicaPosPath()); ok {
+		db.lastRefreshPos = pos
+		return
+	}
+	if !localExisted {
+		return
+	}
+	if pos, ok := readCleanShutdown(db.cleanShutdownPath()); ok {
+		db.lastRefreshPos = pos
+		return
+	}
+	if readLeaseGen(db.leaseGenPath()) == 0 {
 		return
 	}
 	pos, err := db.latestReplicaTXID(ctx)
 	if err != nil {
-		db.logger.Warn("s3lite: seeding follower refresh position failed; first refresh may be redundant", "error", err)
+		db.logger.Warn("s3lite: seeding follower refresh position failed; the first refresh fetches", "error", err)
 		return
 	}
 	db.lastRefreshPos = pos

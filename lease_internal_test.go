@@ -5126,3 +5126,284 @@ func TestWritableOpenRemovesReplicaPos(t *testing.T) {
 		})
 	}
 }
+
+// openKeptFollower opens a follower over localPath against replicaDir, with a long lease
+// TTL so its loop never promotes during a test.
+func openKeptFollower(t *testing.T, localPath, replicaDir string) *DB {
+	t.Helper()
+	f, err := Open(context.Background(), Config{
+		LocalPath: localPath, BackupTo: replicaDir,
+		Role: RoleFollower, Owner: "follower", LeaseTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// countItems returns the number of rows in items.
+func countItems(t *testing.T, db *DB) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRowContext(context.Background(), `SELECT count(*) FROM items`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// installAdvanceCounter routes advanceFollowFileFunc through a call counter that still
+// runs the real advance.
+func installAdvanceCounter(t *testing.T) *atomic.Int64 {
+	t.Helper()
+	var n atomic.Int64
+	prev := advanceFollowFileFunc
+	advanceFollowFileFunc = func(ctx context.Context, cfg replicaConfig, url, followPath string, target ltx.TXID) (ltx.TXID, error) {
+		n.Add(1)
+		return prev(ctx, cfg, url, followPath, target)
+	}
+	t.Cleanup(func() { advanceFollowFileFunc = prev })
+	return &n
+}
+
+func TestReopenedFollowerRefreshSeesMissedWrites(t *testing.T) {
+	// A follower reopens a kept copy after a peer wrote. It seeds from the position
+	// sidecar, so its first Refresh brings the rows that the copy lacks.
+	ctx := context.Background()
+	replicaDir, insert := startIncrementalLeader(t)
+	insert("v1")
+	localPath := filepath.Join(t.TempDir(), "follower.sqlite3")
+	f := openKeptFollower(t, localPath, "file://"+replicaDir)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	insert("v2")
+	f = openKeptFollower(t, localPath, "file://"+replicaDir)
+	defer f.Close()
+	if advanced, err := f.Refresh(ctx); err != nil || !advanced {
+		t.Fatalf("first Refresh of a reopened kept copy = (%v, %v), want (true, nil)", advanced, err)
+	}
+	if n := countItems(t, f); n != 2 {
+		t.Fatalf("after the first Refresh the follower sees %d rows, want 2", n)
+	}
+}
+
+func TestReopenedCleanLeaderAsFollowerSeesMissedWrites(t *testing.T) {
+	// A former leader that closed cleanly reopens as a follower after a peer wrote. It
+	// seeds from its clean marker, so its first Refresh brings the rows of the peer.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+
+	a, err := Open(ctx, Config{
+		LocalPath: localPath, BackupTo: replicaDir, Role: RoleWriter,
+		Owner: "node", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ExecContext(ctx, `INSERT INTO items (name) VALUES ('a1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil { // clean close: the marker and the lease generation stay
+		t.Fatal(err)
+	}
+
+	b, err := Open(ctx, Config{
+		LocalPath: filepath.Join(t.TempDir(), "peer.sqlite3"), BackupTo: replicaDir,
+		Role: RoleWriter, Owner: "peer", LeaseTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if _, err := b.ExecContext(ctx, `INSERT INTO items (name) VALUES ('b1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	a = openKeptFollower(t, localPath, replicaDir)
+	defer a.Close()
+	if advanced, err := a.Refresh(ctx); err != nil || !advanced {
+		t.Fatalf("first Refresh of a former leader = (%v, %v), want (true, nil)", advanced, err)
+	}
+	var n int
+	if err := a.QueryRowContext(ctx, `SELECT count(*) FROM items WHERE name = 'b1'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatal("after the first Refresh the former leader does not see the row of the peer")
+	}
+}
+
+func TestReopenedFollowerRefreshNoOpWhenCurrent(t *testing.T) {
+	// A follower reopens a kept copy whose sidecar equals the replica position. Its first
+	// Refresh returns false and fetches nothing.
+	ctx := context.Background()
+	replicaDir, insert := startIncrementalLeader(t)
+	insert("v1")
+	localPath := filepath.Join(t.TempDir(), "follower.sqlite3")
+	f := openKeptFollower(t, localPath, "file://"+replicaDir)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	advances := installAdvanceCounter(t)
+	f = openKeptFollower(t, localPath, "file://"+replicaDir)
+	defer f.Close()
+	if advanced, err := f.Refresh(ctx); err != nil || advanced {
+		t.Fatalf("first Refresh of a current kept copy = (%v, %v), want (false, nil)", advanced, err)
+	}
+	if n := advances.Load(); n != 0 {
+		t.Fatalf("a current kept copy fetched: advanceFollowFileFunc was called %d times", n)
+	}
+}
+
+func TestReopenedUnprovenFileRefreshFetches(t *testing.T) {
+	// A follower reopens a local file with no proof: no sidecar, no clean marker and no
+	// lease generation. It seeds 0, so its first Refresh fetches the replica.
+	ctx := context.Background()
+	replicaDir, insert := startIncrementalLeader(t)
+	insert("v1")
+
+	localPath := filepath.Join(t.TempDir(), "follower.sqlite3")
+	local, err := sql.Open("sqlite", localPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`PRAGMA journal_mode=WAL`, itemsSchema, `INSERT INTO items (name) VALUES ('local')`} {
+		if _, err := local.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := local.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	f := openKeptFollower(t, localPath, "file://"+replicaDir)
+	defer f.Close()
+	if advanced, err := f.Refresh(ctx); err != nil || !advanced {
+		t.Fatalf("first Refresh of an unproven file = (%v, %v), want (true, nil)", advanced, err)
+	}
+	var name string
+	if err := f.QueryRowContext(ctx, `SELECT group_concat(name) FROM items`).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	if name != "v1" {
+		t.Fatalf("after the first Refresh the follower reads %q, want the replica rows %q", name, "v1")
+	}
+}
+
+func TestReopenedCrashedLeaderAsFollowerSeedsFromReplica(t *testing.T) {
+	// A crashed former leader (a lease generation, no clean marker) reopens as a follower.
+	// It seeds from the replica, as before, so a refresh against an unchanged replica
+	// keeps the unshipped tail of its local file for the next writer entry.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+
+	w, err := Open(ctx, Config{
+		LocalPath: localPath, BackupTo: replicaDir, Role: RoleWriter,
+		Owner: "node", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		if _, err := w.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, fmt.Sprintf("v%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := 4; i <= 5; i++ { // the unshipped tail
+		if _, err := w.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, fmt.Sprintf("v%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	simulateCrash(t, w)
+	lock.hold(time.Minute) // the stale lease is still held, so the reopen is a follower
+
+	f, err := Open(ctx, Config{
+		LocalPath: localPath, BackupTo: replicaDir, Role: RoleAuto,
+		Owner: "node", LeaseTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.IsLeader() {
+		t.Fatal("the reopen must be a follower while the stale lease is held")
+	}
+	if advanced, err := f.Refresh(ctx); err != nil || advanced {
+		t.Fatalf("first Refresh of a crashed former leader = (%v, %v), want (false, nil)", advanced, err)
+	}
+	if n := countItems(t, f); n != 5 {
+		t.Fatalf("the crashed former leader serves %d rows, want its 5 with the unshipped tail", n)
+	}
+}
+
+func TestNewFollowerSeesWriteBetweenRestoreAndSeed(t *testing.T) {
+	// A peer writes after the restore of a new follower and before its seeding. The
+	// follower seeds from the position that the restore recorded, so its first Refresh
+	// sees the write. The write runs in the last progress callback of the restore.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	w, err := Open(ctx, Config{
+		LocalPath: filepath.Join(t.TempDir(), "leader.sqlite3"), BackupTo: replicaDir,
+		Role: RoleWriter, Owner: "leader", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err := w.ExecContext(ctx, `INSERT INTO items (name) VALUES ('v1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+	var peerErr error
+	f, err := Open(ctx, Config{
+		LocalPath: filepath.Join(t.TempDir(), "follower.sqlite3"), BackupTo: replicaDir,
+		Role: RoleFollower, Owner: "follower", LeaseTTL: time.Minute,
+		OnRestoreProgress: func(applied, total int64) {
+			if total == 0 || applied < total {
+				return
+			}
+			once.Do(func() {
+				if _, peerErr = w.ExecContext(ctx, `INSERT INTO items (name) VALUES ('v2')`); peerErr == nil {
+					peerErr = w.Sync(ctx)
+				}
+			})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	once.Do(func() {}) // orders the read of peerErr after the callback
+	if peerErr != nil {
+		t.Fatalf("peer write: %v", peerErr)
+	}
+	if n := countItems(t, f); n != 1 {
+		t.Fatalf("test setup: the restore holds %d rows, want 1 (the peer wrote after it)", n)
+	}
+	if advanced, err := f.Refresh(ctx); err != nil || !advanced {
+		t.Fatalf("first Refresh = (%v, %v), want (true, nil)", advanced, err)
+	}
+	if n := countItems(t, f); n != 2 {
+		t.Fatalf("after the first Refresh the follower sees %d rows, want 2", n)
+	}
+}

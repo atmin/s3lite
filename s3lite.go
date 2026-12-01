@@ -535,7 +535,7 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 					return nil, oerr
 				}
 				db.initEagerRecovery()
-				db.seedRefreshPos(ctx)
+				db.seedRefreshPos(ctx, localExisted)
 				db.startLeaseLoop()
 				return db, nil
 			}
@@ -571,7 +571,7 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 			return nil, err
 		}
 		db.initEagerRecovery()
-		db.seedRefreshPos(ctx)
+		db.seedRefreshPos(ctx, localExisted)
 		db.startLeaseLoop()
 		return db, nil
 
