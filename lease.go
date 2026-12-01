@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -318,6 +319,158 @@ func (db *DB) tryRenew(ctx context.Context) error {
 	db.lease = newLease
 	db.mu.Unlock()
 	return nil
+}
+
+// safeRenewDeadline is the safe renewal deadline of lease: ExpiresAt minus one sixth of
+// LeaseTTL. A renewal of lease must return before it, and a holder that has no newer
+// lease by then stops replicating. See INVARIANTS.md #2.
+func (db *DB) safeRenewDeadline(lease *litestream.Lease) time.Time {
+	return lease.ExpiresAt.Add(-db.leaseTTL / 6)
+}
+
+// leaseKeeper renews one lease during one writer entry, from the acquire until the
+// handoff to the lease loop. Its goroutine renews at its start, and then every third of
+// LeaseTTL. Each renewal is bounded by the safe renewal deadline of the lease that the
+// keeper holds.
+//
+// The keeper is live while no renewal failed and the time is before the safe renewal
+// deadline of its newest lease. When it stops being live, it cancels ctx and keeps the
+// cause. Every step of the writer entry takes ctx, so a lost lease stops the entry.
+type leaseKeeper struct {
+	db *DB
+	// parent bounds the renewals. When parent is cancelled, the keeper stops and its
+	// cause is the error of parent: a shutdown or a cancelled caller, not a lost lease.
+	parent context.Context
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+
+	stopC    chan struct{}
+	stopOnce sync.Once
+	done     chan struct{}
+
+	mu     sync.Mutex
+	newest *litestream.Lease // the result of the last renewal that succeeded
+	failed error             // the cause of a lost lease; nil while no renewal failed
+}
+
+// startLeaseKeeper starts a keeper for lease, the result of a successful AcquireLease.
+// The context of the keeper derives from parent. The caller must call stop.
+func (db *DB) startLeaseKeeper(parent context.Context, lease *litestream.Lease) *leaseKeeper {
+	ctx, cancel := context.WithCancelCause(parent)
+	k := &leaseKeeper{
+		db:     db,
+		parent: parent,
+		ctx:    ctx,
+		cancel: cancel,
+		stopC:  make(chan struct{}),
+		done:   make(chan struct{}),
+		newest: lease,
+	}
+	go k.run()
+	return k
+}
+
+// run renews until stop, a lost lease or the end of parent.
+func (k *leaseKeeper) run() {
+	defer close(k.done)
+	interval := k.db.leaseTTL / 3
+	if interval <= 0 {
+		interval = time.Second
+	}
+	for {
+		if !k.renew() {
+			return
+		}
+		next := time.NewTimer(interval)
+		deadline := time.NewTimer(time.Until(k.db.safeRenewDeadline(k.lease())))
+		select {
+		case <-next.C:
+			deadline.Stop()
+		case <-deadline.C:
+			next.Stop()
+			k.fail(errors.New("s3lite: no renewal before the safe renewal deadline"))
+			return
+		case <-k.stopC:
+			next.Stop()
+			deadline.Stop()
+			return
+		case <-k.parent.Done():
+			next.Stop()
+			deadline.Stop()
+			return
+		}
+	}
+}
+
+// renew renews the newest lease once, bounded by its safe renewal deadline. It reports
+// whether the keeper goes on. A renewal that ends with parent is a shutdown, as in
+// tryRenew; any other error is a lost lease.
+func (k *leaseKeeper) renew() bool {
+	lease := k.lease()
+	renewCtx, cancel := context.WithDeadline(k.parent, k.db.safeRenewDeadline(lease))
+	newLease, err := k.db.leaser.RenewLease(renewCtx, lease)
+	cancel()
+	if err != nil {
+		if k.parent.Err() == nil {
+			k.fail(err)
+		}
+		return false
+	}
+	k.mu.Lock()
+	k.newest = newLease
+	k.mu.Unlock()
+	return true
+}
+
+// fail records a lost lease, and cancels the context of the keeper with it as the cause.
+func (k *leaseKeeper) fail(err error) {
+	cause := fmt.Errorf("s3lite: writer entry: %w: %w", litestream.ErrLeaseNotHeld, err)
+	k.mu.Lock()
+	k.failed = cause
+	k.mu.Unlock()
+	k.cancel(cause)
+	k.db.logger.Warn("s3lite: the lease was lost during the writer entry", "error", err)
+}
+
+// lease returns the newest lease of the keeper.
+func (k *leaseKeeper) lease() *litestream.Lease {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.newest
+}
+
+// live reports whether no renewal failed, ctx is not done, and the time is before the
+// safe renewal deadline of the newest lease.
+func (k *leaseKeeper) live() bool {
+	return k.cause() == nil
+}
+
+// cause returns why the keeper is not live, or nil while it is live. A lost lease wraps
+// litestream.ErrLeaseNotHeld. The end of parent returns the error of parent.
+func (k *leaseKeeper) cause() error {
+	k.mu.Lock()
+	failed, newest := k.failed, k.newest
+	k.mu.Unlock()
+	if failed != nil {
+		return failed
+	}
+	if k.ctx.Err() != nil {
+		return context.Cause(k.ctx)
+	}
+	if !time.Now().Before(k.db.safeRenewDeadline(newest)) {
+		return fmt.Errorf("s3lite: writer entry: %w: the safe renewal deadline passed", litestream.ErrLeaseNotHeld)
+	}
+	return nil
+}
+
+// stop ends the renewals, waits for the goroutine of the keeper, and returns the newest
+// lease. A renewal in flight completes first, so its result is not lost. stop then
+// cancels ctx. It is safe to call more than once.
+func (k *leaseKeeper) stop() *litestream.Lease {
+	k.stopOnce.Do(func() { close(k.stopC) })
+	<-k.done
+	k.cancel(nil)
+	return k.lease()
 }
 
 // demote steps down from leader: it stops replicating immediately (without a

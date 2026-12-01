@@ -6780,3 +6780,198 @@ func TestYieldLateProbeThenPeerWriteRestores(t *testing.T) {
 		t.Fatalf("after the promotion the writer reads %s, want v1,peer", got)
 	}
 }
+
+// newKeeperDB returns a DB whose fake leaser holds a fresh lease of ttl, for the tests of
+// a keeper alone. A keeper reads only the leaser, the TTL and the logger of its DB, so
+// the test needs no Open.
+func newKeeperDB(t *testing.T, ttl time.Duration) (*DB, *fakeLeaser, *fakeLock, *litestream.Lease) {
+	t.Helper()
+	lock := &fakeLock{}
+	fl := &fakeLeaser{lock: lock, base: "keeper", ttl: ttl}
+	lease, err := fl.AcquireLease(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{leaser: fl, leaseTTL: ttl, logger: slog.New(slog.DiscardHandler)}
+	return db, fl, lock, lease
+}
+
+// lockETag returns the ETag of the lease that lock holds, or "" when it holds none.
+func lockETag(lock *fakeLock) string {
+	lock.mu.Lock()
+	defer lock.mu.Unlock()
+	if lock.lease == nil {
+		return ""
+	}
+	return lock.lease.ETag
+}
+
+func TestLeaseKeeperRenewsAtStart(t *testing.T) {
+	// The first renewal runs at the start of the keeper, not one interval later: the
+	// acquire itself can be slow, and its lease is stamped before the request leaves.
+	ttl := 3 * time.Second // the first interval is 1s, far beyond the wait below
+	db, fl, lock, lease := newKeeperDB(t, ttl)
+
+	k := db.startLeaseKeeper(context.Background(), lease)
+	defer k.stop()
+	waitFor(t, 500*time.Millisecond, func() bool { return fl.renewN.Load() >= 1 }, "the keeper to renew at its start")
+	waitFor(t, 500*time.Millisecond, func() bool { return k.lease().ETag != lease.ETag }, "the keeper to hold the renewed lease")
+	if got, want := k.lease().ETag, lockETag(lock); got != want {
+		t.Fatalf("the keeper holds the lease with ETag %s, the lock has %s", got, want)
+	}
+	if !k.live() {
+		t.Fatalf("the keeper is not live after a successful renewal: %v", k.cause())
+	}
+}
+
+func TestLeaseKeeperRenews(t *testing.T) {
+	// A keeper renews every third of LeaseTTL, so its lease outlives the lease of the
+	// acquire, and the keeper stays live.
+	ttl := 300 * time.Millisecond
+	db, fl, lock, lease := newKeeperDB(t, ttl)
+
+	k := db.startLeaseKeeper(context.Background(), lease)
+	defer k.stop()
+	time.Sleep(2 * ttl)
+
+	if !k.live() {
+		t.Fatalf("the keeper is not live after two TTLs: %v", k.cause())
+	}
+	if n := fl.renewN.Load(); n < 4 {
+		t.Fatalf("the keeper renewed %d times in two TTLs, want at least 4", n)
+	}
+	if !lease.ExpiresAt.Before(time.Now()) {
+		t.Fatal("the lease of the acquire has not expired yet; the test proves nothing")
+	}
+	lock.mu.Lock()
+	expired := lock.lease == nil || lock.lease.IsExpired()
+	lock.mu.Unlock()
+	if expired {
+		t.Fatal("the lock expired while the keeper ran")
+	}
+	// Stop first: a renewal between the two reads would change the lock.
+	if got, want := k.stop().ETag, lockETag(lock); got != want {
+		t.Fatalf("the keeper holds the lease with ETag %s, the lock has %s", got, want)
+	}
+}
+
+func TestLeaseKeeperStopsWhenLockIsReplaced(t *testing.T) {
+	// A renewal that fails because a peer replaced the lock cancels the context of the
+	// keeper, and the cause wraps ErrLeaseNotHeld.
+	ttl := 300 * time.Millisecond
+	db, fl, lock, lease := newKeeperDB(t, ttl)
+
+	k := db.startLeaseKeeper(context.Background(), lease)
+	defer k.stop()
+	waitFor(t, time.Second, func() bool { return fl.renewN.Load() >= 1 }, "the first renewal")
+	lock.steal("thief", time.Minute)
+
+	select {
+	case <-k.ctx.Done():
+	case <-time.After(2 * ttl):
+		t.Fatal("the keeper did not cancel its context after the lock was replaced")
+	}
+	if k.live() {
+		t.Fatal("a keeper whose renewal failed reports live")
+	}
+	if err := k.cause(); !errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("cause = %v, want an error that wraps ErrLeaseNotHeld", err)
+	}
+}
+
+func TestLeaseKeeperStopsWhenRenewBlocks(t *testing.T) {
+	// A renewal that blocks stops the keeper before its lease expires: the renewal is
+	// bounded by the safe renewal deadline of the lease that the keeper holds.
+	ttl := 600 * time.Millisecond
+	db, fl, _, lease := newKeeperDB(t, ttl)
+	fl.renewBlocks.Store(true)
+
+	k := db.startLeaseKeeper(context.Background(), lease)
+	defer k.stop()
+
+	select {
+	case <-k.ctx.Done():
+		if now := time.Now(); !now.Before(lease.ExpiresAt) {
+			t.Fatalf("the keeper stopped at %v, not before the lease expired at %v", now, lease.ExpiresAt)
+		}
+	case <-time.After(ttl + time.Second):
+		t.Fatal("the keeper never stopped while its renewal blocked")
+	}
+	if k.live() {
+		t.Fatal("a keeper whose renewal blocked reports live")
+	}
+	if err := k.cause(); !errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("cause = %v, want an error that wraps ErrLeaseNotHeld", err)
+	}
+	if got := k.stop(); got.ETag != lease.ETag {
+		t.Fatalf("stop returned the lease with ETag %s, want the lease of the acquire %s", got.ETag, lease.ETag)
+	}
+}
+
+func TestLeaseKeeperStopReturnsNewestLease(t *testing.T) {
+	// stop ends the renewals and returns the newest lease, which still holds the lock:
+	// a release with it frees the lock.
+	ttl := 300 * time.Millisecond
+	db, fl, lock, lease := newKeeperDB(t, ttl)
+
+	k := db.startLeaseKeeper(context.Background(), lease)
+	waitFor(t, 2*time.Second, func() bool { return fl.renewN.Load() >= 3 }, "three renewals")
+	newest := k.stop()
+
+	if newest.ETag == lease.ETag {
+		t.Fatal("stop returned the lease of the acquire after three renewals")
+	}
+	if want := lockETag(lock); newest.ETag != want {
+		t.Fatalf("stop returned the lease with ETag %s, the lock has %s", newest.ETag, want)
+	}
+	n := fl.renewN.Load()
+	time.Sleep(ttl)
+	if got := fl.renewN.Load(); got != n {
+		t.Fatalf("the keeper renewed %d times after stop", got-n)
+	}
+	if err := fl.ReleaseLease(context.Background(), newest); err != nil {
+		t.Fatalf("release with the newest lease: %v", err)
+	}
+	if etag := lockETag(lock); etag != "" {
+		t.Fatalf("the lock is still held with ETag %s after the release", etag)
+	}
+}
+
+func TestLeaseKeeperLeavesNoGoroutine(t *testing.T) {
+	// A keeper leaves no goroutine behind, whether it is stopped while live or after a
+	// renewal failed.
+	for _, tc := range []struct {
+		name string
+		fail func(*fakeLeaser, *fakeLock)
+	}{
+		{"live", nil},
+		{"lock replaced", func(_ *fakeLeaser, lock *fakeLock) { lock.steal("thief", time.Minute) }},
+		{"renewal blocks", func(fl *fakeLeaser, _ *fakeLock) { fl.renewBlocks.Store(true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ttl := 300 * time.Millisecond
+			db, fl, lock, lease := newKeeperDB(t, ttl)
+			runtime.GC()
+			baseline := runtime.NumGoroutine()
+
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			k := db.startLeaseKeeper(parent, lease)
+			waitFor(t, time.Second, func() bool { return fl.renewN.Load() >= 1 }, "the first renewal")
+			if tc.fail != nil {
+				tc.fail(fl, lock)
+				select {
+				case <-k.ctx.Done():
+				case <-time.After(2 * time.Second):
+					t.Fatal("the keeper did not stop after its renewal failed")
+				}
+			}
+			k.stop()
+			cancel()
+			waitFor(t, 2*time.Second, func() bool {
+				runtime.GC()
+				return runtime.NumGoroutine() <= baseline
+			}, fmt.Sprintf("goroutines to return to the baseline %d", baseline))
+		})
+	}
+}
