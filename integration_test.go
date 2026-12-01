@@ -327,6 +327,128 @@ func TestFollowerIncrementalRefreshS3(t *testing.T) {
 	}
 }
 
+func TestKeptCopiesAlternateS3(t *testing.T) {
+	// Over real object storage, two instances keep one local file each between runs.
+	// They alternate as follower and writer, and each run closes its instance. A
+	// follower's first Refresh brings every row that its kept copy lacks, and a kept
+	// copy that takes the lease never ships a stale lineage: a new instance reads every
+	// row at the end. See INVARIANTS.md #6 and #9.
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	env := startMinIO(ctx, t, "keptcopies")
+	bucketURL := "s3://keptcopies/db"
+	root := t.TempDir()
+	schema := `CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT)`
+
+	open := func(owner string, role s3lite.Role) *s3lite.DB {
+		t.Helper()
+		db, err := s3lite.Open(ctx, s3lite.Config{
+			LocalPath:  filepath.Join(root, owner+".sqlite3"),
+			BackupTo:   bucketURL,
+			S3:         env.cfg,
+			Role:       role,
+			Owner:      owner,
+			LeaseTTL:   time.Minute,
+			Migrations: []string{schema},
+		})
+		if err != nil {
+			t.Fatalf("open %s as %s: %v", owner, role, err)
+		}
+		if leads := role != s3lite.RoleFollower; db.IsLeader() != leads {
+			t.Fatalf("%s as %s: IsLeader = %v, want %v", owner, role, db.IsLeader(), leads)
+		}
+		return db
+	}
+	write := func(db *s3lite.DB, name string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, name); err != nil {
+			t.Fatalf("insert %s: %v", name, err)
+		}
+	}
+	refresh := func(db *s3lite.DB) {
+		t.Helper()
+		if advanced, err := db.Refresh(ctx); err != nil || !advanced {
+			t.Fatalf("Refresh = (%v, %v), want (true, nil)", advanced, err)
+		}
+	}
+	read := func(db *s3lite.DB, want string) {
+		t.Helper()
+		var got string
+		if err := db.QueryRowContext(ctx, `SELECT coalesce(group_concat(name, ','), '') FROM (SELECT name FROM items ORDER BY id)`).Scan(&got); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if got != want {
+			t.Fatalf("reads %q, want %q", got, want)
+		}
+	}
+	closeDB := func(db *s3lite.DB) {
+		t.Helper()
+		if err := db.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	}
+
+	// A writes row 1 as the writer.
+	a := open("a", s3lite.RoleWriter)
+	write(a, "r1")
+	closeDB(a)
+
+	// B opens as a follower and reads row 1.
+	b := open("b", s3lite.RoleFollower)
+	read(b, "r1")
+	closeDB(b)
+
+	// A writes row 2 as the writer.
+	a = open("a", s3lite.RoleWriter)
+	write(a, "r2")
+	closeDB(a)
+
+	// B reopens as a follower, refreshes, and reads row 2.
+	b = open("b", s3lite.RoleFollower)
+	refresh(b)
+	read(b, "r1,r2")
+	closeDB(b)
+
+	// A writes row 3 as the writer.
+	a = open("a", s3lite.RoleWriter)
+	write(a, "r3")
+	closeDB(a)
+
+	// B reopens as RoleAuto, becomes the leader, and writes row 4.
+	b = open("b", s3lite.RoleAuto)
+	read(b, "r1,r2,r3")
+	write(b, "r4")
+	closeDB(b)
+
+	// A reopens as a follower, refreshes, and reads rows 1 to 4.
+	a = open("a", s3lite.RoleFollower)
+	refresh(a)
+	read(a, "r1,r2,r3,r4")
+	closeDB(a)
+
+	// A reopens as RoleAuto, becomes the leader, and writes row 5.
+	a = open("a", s3lite.RoleAuto)
+	read(a, "r1,r2,r3,r4")
+	write(a, "r5")
+	closeDB(a)
+
+	// A new instance restores from the bucket and reads rows 1 to 5.
+	fresh, err := s3lite.Open(ctx, s3lite.Config{
+		LocalPath: filepath.Join(root, "fresh.sqlite3"),
+		BackupTo:  bucketURL,
+		S3:        env.cfg,
+		Role:      s3lite.RoleFollower,
+		Owner:     "fresh",
+		LeaseTTL:  time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	defer fresh.Close()
+	read(fresh, "r1,r2,r3,r4,r5")
+}
+
 func TestLeaseStealFencesWriterS3(t *testing.T) {
 	// The real-S3 replay of the fake suite's steal, validating fakeLock's fidelity to
 	// s3.Leaser over MinIO: planting a foreign, already-expired lock.json rotates the
