@@ -120,16 +120,33 @@ func newS3APIClient(ctx context.Context, s3cfg S3Config) (*awss3.Client, error) 
 	}), nil
 }
 
-// becomeLeaderLocked starts replication and opens a writable handle for a freshly
-// acquired lease. On failure it leaves replication stopped so the caller can
-// release the lease. restored records whether entering the writer role replaced the
-// local file with the replica (a takeover) or resumed it in place; it is surfaced by
-// LastPromoteOutcome. The caller must hold db.mu (or be in single-threaded Open).
-func (db *DB) becomeLeaderLocked(ctx context.Context, lease *litestream.Lease, restored bool) error {
-	if err := db.startReplicationLocked(ctx); err != nil {
+// becomeLeaderLocked ends a writer entry under the keeper k, after the restore decision
+// and the restore. Its steps run in this order:
+//  1. It removes the position sidecar and records the tenure. Both writes sync a file,
+//     and such a sync can block, so they come before replication starts.
+//  2. It starts replication.
+//  3. It opens the writable handle, runs the migrations and pings, by openWriterLocked.
+//  4. It hands off: k renews once more, and the lease and the leadership are published
+//     together.
+//
+// Every step takes the context of k, so a lost lease ends the step. After each step the
+// entry checks k. When k is not live, the entry stops the replication that it started
+// with a cancelled context and sets the handle read-only, as demote does, and returns
+// the cause. It does the same when a step fails. The caller then ends the entry with
+// endEntry. restored records whether entering the writer role replaced the local file
+// with the replica (a takeover) or resumed it in place; it is surfaced by
+// LastPromoteOutcome.
+//
+// The caller must hold db.mu. The renewal of the handoff runs without it, so
+// becomeLeaderLocked releases db.mu for that renewal and takes it again for the
+// publication.
+func (db *DB) becomeLeaderLocked(k *leaseKeeper, restored bool) error {
+	ctx := k.ctx
+	// Local writes make the position sidecar false, so it goes before the writable open.
+	if err := removeSidecar(db.replicaPosPath()); err != nil {
 		return err
 	}
-	db.recordTenure(lease, restored)
+	db.recordTenure(k.lease(), restored)
 	// Becoming leader invalidates any clean-shutdown marker: from now until our next
 	// clean Close the local file is being written, so a stale marker must never later be
 	// mistaken for "cleanly closed and unchanged." A failed removal is still safe — a
@@ -137,10 +154,40 @@ func (db *DB) becomeLeaderLocked(ctx context.Context, lease *litestream.Lease, r
 	if err := os.Remove(db.cleanShutdownPath()); err != nil && !os.IsNotExist(err) {
 		db.logger.Warn("s3lite: clearing clean-shutdown marker failed", "error", err)
 	}
-	if err := db.openWriterLocked(ctx); err != nil {
-		db.stopReplicationLocked(canceledContext())
+	if err := k.cause(); err != nil {
 		return err
 	}
+
+	if err := db.startReplicationLocked(ctx); err != nil {
+		return err
+	}
+	// From here on a failure stops the replication that the entry started, as demote does:
+	// a lost lease may already belong to another writer, so no final sync.
+	fail := func(err error) error {
+		db.stopReplicationLocked(canceledContext())
+		if db.connector != nil {
+			db.connector.setMode(true)
+		}
+		return err
+	}
+	if err := k.cause(); err != nil {
+		return fail(err)
+	}
+	if err := db.openWriterLocked(ctx); err != nil {
+		return fail(err)
+	}
+	if err := k.cause(); err != nil {
+		return fail(err)
+	}
+
+	db.mu.Unlock()
+	lease, err := k.handoff()
+	db.mu.Lock()
+	if err != nil {
+		return fail(err)
+	}
+	// One publication: the lease loop sees a leader only with a lease that outlives its
+	// first tick.
 	db.lease = lease
 	db.isLeader = true
 	// A writer entry settles any unshipped-tail obligation: the tail either shipped via
@@ -150,6 +197,35 @@ func (db *DB) becomeLeaderLocked(ctx context.Context, lease *litestream.Lease, r
 	db.promoteOutcome = PromoteOutcome{Restored: restored, Generation: lease.Generation}
 	db.promoteOutcomeValid = true
 	return nil
+}
+
+// endEntry ends a writer entry that failed with err. It stops the keeper k and releases
+// the newest lease of k, the result of the last renewal that succeeded, not the lease of
+// the acquire. The release outlives a cancelled entry, bounded by the expiry of that
+// lease. The replication that the entry started is already stopped.
+//
+// It returns the error of the entry: the cause of a lost lease, which wraps
+// litestream.ErrLeaseNotHeld; ErrClosed when Close ended the entry; the error of the
+// context of the caller when the caller ended it; and err otherwise.
+func (db *DB) endEntry(k *leaseKeeper, err error) error {
+	lease := k.stop()
+	cause := k.cause()
+	releaseCtx, cancel := context.WithDeadline(context.WithoutCancel(k.parent), lease.ExpiresAt)
+	db.releaseQuietly(releaseCtx, lease)
+	cancel()
+	switch {
+	case cause == nil:
+		return err
+	case errors.Is(cause, litestream.ErrLeaseNotHeld):
+		if err != cause {
+			db.logger.Warn("s3lite: the writer entry stopped after the lease was lost", "error", err)
+		}
+		return cause
+	case db.shutdownCtx != nil && db.shutdownCtx.Err() != nil:
+		return ErrClosed
+	default:
+		return cause
+	}
 }
 
 // recordTenure records the lock owner of lease in the tenure sidecar, so a later writer
@@ -439,14 +515,15 @@ func (k *leaseKeeper) lease() *litestream.Lease {
 	return k.newest
 }
 
-// live reports whether no renewal failed, ctx is not done, and the time is before the
+// live reports whether no renewal failed, parent is not done, and the time is before the
 // safe renewal deadline of the newest lease.
 func (k *leaseKeeper) live() bool {
 	return k.cause() == nil
 }
 
 // cause returns why the keeper is not live, or nil while it is live. A lost lease wraps
-// litestream.ErrLeaseNotHeld. The end of parent returns the error of parent.
+// litestream.ErrLeaseNotHeld. The end of parent returns the error of parent. stop does
+// not change the cause.
 func (k *leaseKeeper) cause() error {
 	k.mu.Lock()
 	failed, newest := k.failed, k.newest
@@ -454,8 +531,8 @@ func (k *leaseKeeper) cause() error {
 	if failed != nil {
 		return failed
 	}
-	if k.ctx.Err() != nil {
-		return context.Cause(k.ctx)
+	if err := k.parent.Err(); err != nil {
+		return err
 	}
 	if !time.Now().Before(k.db.safeRenewDeadline(newest)) {
 		return fmt.Errorf("s3lite: writer entry: %w: the safe renewal deadline passed", litestream.ErrLeaseNotHeld)
@@ -471,6 +548,31 @@ func (k *leaseKeeper) stop() *litestream.Lease {
 	<-k.done
 	k.cancel(nil)
 	return k.lease()
+}
+
+// handoff ends the keeper and returns a fresh lease for the lease loop. It stops the
+// goroutine of the keeper, and then renews the newest lease, bounded by its safe
+// renewal deadline. A response can be slow, and a lease is stamped before its request
+// leaves. So handoff accepts a lease only when its safe renewal deadline is more than
+// one third of LeaseTTL away, so that it outlives the first tick of the lease loop, and
+// renews again otherwise. Each renewal that succeeds becomes the newest lease, so an
+// entry that fails after it releases that lease.
+func (k *leaseKeeper) handoff() (*litestream.Lease, error) {
+	k.stop()
+	for {
+		if err := k.cause(); err != nil {
+			return nil, err
+		}
+		if !k.renew() {
+			return nil, k.cause()
+		}
+		lease := k.lease()
+		if time.Until(k.db.safeRenewDeadline(lease)) > k.db.leaseTTL/3 {
+			return lease, nil
+		}
+		k.db.logger.Info("s3lite: the renewal of the handoff returned late; renewing again",
+			"safe_renewal_deadline", k.db.safeRenewDeadline(lease))
+	}
 }
 
 // demote steps down from leader: it stops replicating immediately (without a
@@ -759,6 +861,10 @@ func promotionSkipTicks(failures int) int {
 // acquire+restore so concurrent callers cannot both restore and both reach
 // becomeLeaderLocked. It returns true when this instance is (or has just become)
 // the writer, and false with a nil error when the lease is still held elsewhere.
+//
+// The entry runs under a keeper from the acquire on, and Close waits for it. The
+// context of ctx and the shutdown context of Close both end the acquire and the entry:
+// a cancelled caller returns the error of its context, and Close returns ErrClosed.
 func (db *DB) tryPromoteOnce(ctx context.Context) (bool, error) {
 	if db.IsLeader() { // fast path: no S3 I/O, no lock contention
 		return true, nil
@@ -768,9 +874,14 @@ func (db *DB) tryPromoteOnce(ctx context.Context) (bool, error) {
 	if db.IsLeader() { // recheck: the loop (or another caller) may have promoted us
 		return true, nil
 	}
-	if db.isClosing() { // do not resurrect an instance that is shutting down
+	if !db.beginEntry() { // do not resurrect an instance that is shutting down
 		return false, ErrClosed
 	}
+	defer db.entries.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(db.shutdownCtx, cancel)()
+
 	lease, err := db.leaser.AcquireLease(ctx)
 	if err != nil {
 		var held *litestream.LeaseExistsError
@@ -779,16 +890,37 @@ func (db *DB) tryPromoteOnce(ctx context.Context) (bool, error) {
 			// promoted — covered by the recheck above). Normal no-op.
 			return db.IsLeader(), nil
 		}
+		if db.shutdownCtx.Err() != nil {
+			return false, ErrClosed
+		}
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
 		return false, err
 	}
-	if err := db.promote(ctx, lease); err != nil {
-		db.releaseQuietly(ctx, lease)
-		return false, err
+	k := db.startLeaseKeeper(ctx, lease)
+	if err := db.promote(k); err != nil {
+		return false, db.endEntry(k, err)
 	}
 	return true, nil
+}
+
+// beginEntry registers a writer entry of a promotion, so CloseContext waits for it. It
+// returns false once Close has begun. Close cancels the shutdown context under entryMu
+// before it waits, so an entry registers either before that wait or not at all. It is
+// not db.mu: a running entry holds db.mu during its steps, and Close must not wait for
+// them before it cancels.
+func (db *DB) beginEntry() bool {
+	if db.isClosing() {
+		return false
+	}
+	db.entryMu.Lock()
+	defer db.entryMu.Unlock()
+	if db.shutdownCtx.Err() != nil {
+		return false
+	}
+	db.entries.Add(1)
+	return true
 }
 
 // isClosing reports whether Close has begun tearing the instance down.
@@ -913,10 +1045,14 @@ func (db *DB) refreshFollowerOnce(ctx context.Context) (bool, error) {
 // state (the previous writer's final sync) and starts replicating. The stable
 // *sql.DB is not replaced — the connector re-dials the restored file writable
 // and drops the superseded read-only connections — so callers keep their handle.
-func (db *DB) promote(ctx context.Context, lease *litestream.Lease) error {
+// Every step runs with the context of the keeper k. On an error the caller ends the
+// entry with endEntry, and the instance stays a read-only follower.
+func (db *DB) promote(k *leaseKeeper) error {
+	ctx, lease := k.ctx, k.lease()
 	db.mu.Lock()
 	if db.isLeader {
 		db.mu.Unlock()
+		k.stop()
 		return nil
 	}
 	db.mu.Unlock()
@@ -962,13 +1098,13 @@ func (db *DB) promote(ctx context.Context, lease *litestream.Lease) error {
 		db.mu.Unlock()
 		return ErrClosed
 	}
-	if err := db.becomeLeaderLocked(ctx, lease, needRestore); err != nil {
+	if err := db.becomeLeaderLocked(k, needRestore); err != nil {
 		db.connector.setMode(true) // remain a read-only follower
 		db.mu.Unlock()
 		return err
 	}
 	onPromote := db.onPromote
-	generation := lease.Generation
+	generation := db.lease.Generation
 	db.mu.Unlock()
 
 	db.logger.Info("s3lite: promoted to writer", "generation", generation)

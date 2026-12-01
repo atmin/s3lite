@@ -359,6 +359,14 @@ type DB struct {
 	loopCancel context.CancelFunc
 	wg         sync.WaitGroup
 
+	// shutdownCtx ends a running writer entry of a promotion, also one that waits for
+	// its acquire. CloseContext cancels it under entryMu first, and then waits for
+	// entries, which counts the running entries of promotions (see beginEntry).
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
+	entryMu        sync.Mutex
+	entries        sync.WaitGroup
+
 	// yieldC hands a YieldLease call to the leaseLoop goroutine to execute (so a yield is
 	// serialized with renew/promote/refresh by construction); loopDone is closed when that
 	// goroutine exits, so a yield enqueued as the loop tears down does not block forever.
@@ -378,7 +386,9 @@ type DB struct {
 // With an s3:// BackupTo the instance first coordinates via the lease (see
 // Config.Role): a writer replicates and runs Migrations as above; a follower opens
 // read-only, skips replication and Migrations, and serves the restored snapshot.
-// Open returns *litestream.LeaseExistsError for RoleWriter when the lease is held.
+// Open returns *litestream.LeaseExistsError for RoleWriter when the lease is held. A
+// writer entry renews its lease from the acquire on. When that renewal fails, Open
+// returns an error that wraps litestream.ErrLeaseNotHeld, in every role.
 //
 // Call Close when done to flush replication, release the lease, and free
 // resources.
@@ -433,12 +443,15 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	db := &DB{
 		cfg:                 cfg,
 		logger:              logger,
 		role:                cfg.Role,
 		leaseTTL:            leaseTTL,
 		shutdownSyncTimeout: shutdownSyncTimeout,
+		shutdownCtx:         shutdownCtx,
+		shutdownCancel:      shutdownCancel,
 	}
 
 	// Coordination (the lease) needs the object store's atomic conditional write,
@@ -553,17 +566,27 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 		// replica above, or freshly created) reads as restored, erring the same
 		// conservative direction as the guard: the local bytes are the replica lineage,
 		// not a resumed tail. See LastPromoteOutcome.
+		//
+		// A keeper renews the lease from here until the handoff, so a slow restore, a slow
+		// start of replication or a slow migration cannot outlive LeaseTTL. A lost lease
+		// fails Open in every role, with an error that wraps litestream.ErrLeaseNotHeld.
+		k := db.startLeaseKeeper(ctx, lease)
 		restored := !localExisted
-		if db.openDirectNeedsRestore(ctx, lease) {
-			if err := db.restoreLocalFromReplica(ctx); err != nil {
-				_ = db.leaser.ReleaseLease(ctx, lease)
-				return nil, err
+		if db.openDirectNeedsRestore(k.ctx, lease) {
+			if err := db.restoreLocalFromReplica(k.ctx); err != nil {
+				return nil, db.endEntry(k, err)
 			}
 			restored = true
 		}
-		if err := db.becomeLeaderLocked(ctx, lease, restored); err != nil {
-			_ = db.leaser.ReleaseLease(ctx, lease)
-			return nil, err
+		db.mu.Lock()
+		err = db.becomeLeaderLocked(k, restored)
+		db.mu.Unlock()
+		if err != nil {
+			// The entry may have opened the handle. Open returns no instance, so close it.
+			if db.DB != nil {
+				_ = db.DB.Close()
+			}
+			return nil, db.endEntry(k, err)
 		}
 		db.startLeaseLoop()
 		return db, nil
@@ -614,6 +637,13 @@ func precreateWAL(ctx context.Context, path string) error {
 	return err
 }
 
+// openStoreFunc opens the litestream store of a writer. It is a package var so tests
+// can slow the start of replication and see the stores that it opens; in production it
+// is always Store.Open.
+var openStoreFunc = func(ctx context.Context, store *litestream.Store) error {
+	return store.Open(ctx)
+}
+
 // startReplicationLocked builds and opens the litestream store for the current
 // LocalPath. The caller must hold db.mu (or be in single-threaded Open).
 func (db *DB) startReplicationLocked(ctx context.Context) error {
@@ -641,7 +671,7 @@ func (db *DB) startReplicationLocked(ctx context.Context) error {
 	// Make store.Close perform a bounded, durable final sync so a clean Close
 	// flushes all committed writes. SetShutdownSyncTimeout propagates to lsDB.
 	store.SetShutdownSyncTimeout(db.shutdownSyncTimeout)
-	if err := store.Open(ctx); err != nil {
+	if err := openStoreFunc(ctx, store); err != nil {
 		return fmt.Errorf("s3lite: litestream open: %w", err)
 	}
 
@@ -724,13 +754,22 @@ func (db *DB) Close() error {
 // first call every later call is a nil no-op. (Concurrent calls from multiple
 // goroutines are not made safe — serialise your shutdown.)
 func (db *DB) CloseContext(ctx context.Context) error {
-	// Stop the renew/promotion loop first and wait for it to exit, so it cannot
+	// End a running writer entry of a promotion first, also one that waits for its
+	// acquire. The cancel runs under entryMu, so no entry registers after the wait
+	// below. It does not take mu, which a running entry holds during its steps.
+	db.entryMu.Lock()
+	if db.shutdownCancel != nil {
+		db.shutdownCancel()
+	}
+	db.entryMu.Unlock()
+	// Stop the renew/promotion loop and wait for it to exit, so it cannot
 	// race the teardown below (e.g. renew a lease we are about to release, or
-	// swap the sql handle mid-close).
+	// swap the sql handle mid-close). Then wait for the running entries, before mu.
 	if db.loopCancel != nil {
 		db.loopCancel()
 	}
 	db.wg.Wait()
+	db.entries.Wait()
 
 	db.mu.Lock()
 	defer db.mu.Unlock()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/file"
 	"github.com/superfly/ltx"
+	"modernc.org/sqlite"
 )
 
 // fakeLock is an in-memory model of a single lease lock with the same CAS
@@ -141,12 +143,47 @@ type fakeLeaser struct {
 	// before YieldLease, so the channel handoff in YieldLease orders the write ahead of this
 	// read on the loop goroutine.
 	onRelease func()
+	// The fields below steer a writer entry; set them before the leaser is used (see
+	// installEntryLeaser). acquireDelay delays the response of a successful acquire, and
+	// onAcquired runs before that delay. renewHook, called with the number of the
+	// renewal, can delay its response or fail it. The lock stamps a lease before the
+	// delay, as S3 stamps a lease before a slow response arrives. A response that the
+	// context of the caller ends returns the error of the context, and the lock keeps
+	// the new lease.
+	acquireDelay time.Duration
+	onAcquired   func()
+	renewHook    func(n int64) (delay time.Duration, err error)
+	// renewInFlight counts the renewals that run now, and renewMaxInFlight the most
+	// that ever ran at the same time.
+	renewInFlight    atomic.Int64
+	renewMaxInFlight atomic.Int64
+	// renewOK counts the renewals that returned a lease.
+	renewOK atomic.Int64
+}
+
+// blockAcquireKey marks a context whose AcquireLease blocks until the context is done.
+type blockAcquireKey struct{}
+
+// sleepCtx sleeps for d, or until ctx is done. It returns the error of ctx then.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (f *fakeLeaser) Type() string { return "fake" }
 func (f *fakeLeaser) AcquireLease(ctx context.Context) (*litestream.Lease, error) {
 	if err := ctx.Err(); err != nil { // mirror the real leaser: acquisition does I/O
 		return nil, err
+	}
+	if ctx.Value(blockAcquireKey{}) != nil { // an acquire that never answers
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	f.acquireN.Add(1)
 	owner, err := newLockOwner(f.base)
@@ -159,13 +196,33 @@ func (f *fakeLeaser) AcquireLease(ctx context.Context) (*litestream.Lease, error
 		return nil, err
 	}
 	f.replaced, f.existed = replaced, existed
+	if f.onAcquired != nil {
+		f.onAcquired()
+	}
+	if f.acquireDelay > 0 {
+		if err := sleepCtx(ctx, f.acquireDelay); err != nil {
+			return nil, err
+		}
+	}
 	return lease, nil
 }
 
 // replacedOwner reports the lock owner that the last successful acquire replaced.
 func (f *fakeLeaser) replacedOwner() (string, bool) { return f.replaced, f.existed }
 func (f *fakeLeaser) RenewLease(ctx context.Context, l *litestream.Lease) (*litestream.Lease, error) {
-	f.renewN.Add(1)
+	n := f.renewN.Add(1)
+	inFlight := f.renewInFlight.Add(1)
+	defer f.renewInFlight.Add(-1)
+	for m := f.renewMaxInFlight.Load(); inFlight > m && !f.renewMaxInFlight.CompareAndSwap(m, inFlight); m = f.renewMaxInFlight.Load() {
+	}
+	var delay time.Duration
+	if f.renewHook != nil {
+		d, err := f.renewHook(n)
+		if err != nil {
+			return nil, err
+		}
+		delay = d
+	}
 	if f.renewBlocks.Load() {
 		// A renew into a network black hole: S3 requests have no overall response
 		// timeout, so the call returns nothing until the caller's ctx is done. This
@@ -176,7 +233,25 @@ func (f *fakeLeaser) RenewLease(ctx context.Context, l *litestream.Lease) (*lite
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return f.lock.renew(l, f.owner, f.ttl)
+	lease, err := f.lock.renew(l, f.owner, f.ttl)
+	if err == nil && delay > 0 {
+		if err := sleepCtx(ctx, delay); err != nil {
+			return nil, err
+		}
+	}
+	if err == nil {
+		f.renewOK.Add(1)
+	}
+	return lease, err
+}
+
+// armAfterFreshRenewal waits until a renewal of f returns, and then sets armed. The
+// keeper then holds a fresh lease, so a late response of the next renewal stays within
+// its safe renewal deadline. Call it from the last migration: the handoff follows.
+func armAfterFreshRenewal(t *testing.T, f *fakeLeaser, armed *atomic.Bool) {
+	n := f.renewOK.Load()
+	waitFor(t, 2*time.Second, func() bool { return f.renewOK.Load() > n }, "a fresh renewal of the keeper")
+	armed.Store(true)
 }
 func (f *fakeLeaser) ReleaseLease(ctx context.Context, l *litestream.Lease) error {
 	if f.onRelease != nil {
@@ -1483,11 +1558,13 @@ func TestShutdownDuringRenewDoesNotDemote(t *testing.T) {
 
 	fl := db.leaser.(*fakeLeaser)
 	fl.renewBlocks.Store(true)
+	// The writer entry renews too, so count from after Open.
+	before := fl.renewN.Load()
 
 	// Wait until the loop is parked inside the blocking renew, then Close. The
 	// parent-ctx cancellation frees the renew well before its deadline (ExpiresAt −
 	// TTL/6) could demote, so Close — not the deadline — ends the renew.
-	waitFor(t, 3*time.Second, func() bool { return fl.renewN.Load() >= 1 }, "loop to enter renew")
+	waitFor(t, 3*time.Second, func() bool { return fl.renewN.Load() > before }, "loop to enter renew")
 
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close during a hung renew should be clean, got %v", err)
@@ -7021,4 +7098,876 @@ func TestLeaseKeeperLeavesNoGoroutine(t *testing.T) {
 			}, fmt.Sprintf("goroutines to return to the baseline %d", baseline))
 		})
 	}
+}
+
+// The tests below pin the writer entry under a keeper (INVARIANTS.md #2): a slow step
+// keeps the lease, a lost lease stops the entry, and the entry ends through the keeper.
+
+// entryTTL is the LeaseTTL of the tests of a writer entry. A slow step stalls for three
+// of it, and a keeper renews every third of it.
+const entryTTL = 600 * time.Millisecond
+
+// hookMigration is a migration that runs the function of installMigrationHook.
+const hookMigration = `SELECT s3lite_test_hook()`
+
+var (
+	migrationHook    atomic.Pointer[func()]
+	registerHookOnce sync.Once
+)
+
+// installMigrationHook makes hookMigration run fn, on the goroutine of the writer entry.
+// Install it before the instance opens connections: SQLite knows the function only on
+// connections that open after its registration.
+func installMigrationHook(t *testing.T, fn func()) {
+	t.Helper()
+	registerHookOnce.Do(func() {
+		sqlite.MustRegisterScalarFunction("s3lite_test_hook", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+			if h := migrationHook.Load(); h != nil {
+				(*h)()
+			}
+			return nil, nil
+		})
+	})
+	migrationHook.Store(&fn)
+	t.Cleanup(func() { migrationHook.Store(nil) })
+}
+
+// installRestoreHook makes each restore of restoreDBFunc run fn with its context first.
+func installRestoreHook(t *testing.T, fn func(ctx context.Context)) {
+	t.Helper()
+	prev := restoreDBFunc
+	restoreDBFunc = func(ctx context.Context, cfg replicaConfig, url, dest string, logger *slog.Logger, onProgress func(applied, total int64)) error {
+		fn(ctx)
+		return prev(ctx, cfg, url, dest, logger, onProgress)
+	}
+	t.Cleanup(func() { restoreDBFunc = prev })
+}
+
+// installSyncDirHook makes each directory sync before a tenure record run fn first.
+func installSyncDirHook(t *testing.T, fn func()) {
+	t.Helper()
+	prev := syncDirFunc
+	syncDirFunc = func(dir string) error {
+		fn()
+		return prev(dir)
+	}
+	t.Cleanup(func() { syncDirFunc = prev })
+}
+
+// storeRecorder records each litestream store that a writer entry opens.
+type storeRecorder struct {
+	mu     sync.Mutex
+	stores []*litestream.Store
+}
+
+// installStoreRecorder routes openStoreFunc through a new storeRecorder. before, when it
+// is set, runs with the context of the entry before each store opens.
+func installStoreRecorder(t *testing.T, before func(ctx context.Context)) *storeRecorder {
+	t.Helper()
+	r := &storeRecorder{}
+	prev := openStoreFunc
+	openStoreFunc = func(ctx context.Context, store *litestream.Store) error {
+		r.mu.Lock()
+		r.stores = append(r.stores, store)
+		r.mu.Unlock()
+		if before != nil {
+			before(ctx)
+		}
+		return prev(ctx, store)
+	}
+	t.Cleanup(func() { openStoreFunc = prev })
+	return r
+}
+
+// running returns the number of recorded stores whose database still replicates.
+func (r *storeRecorder) running() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, s := range r.stores {
+		for _, d := range s.DBs() {
+			if d.IsOpen() {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// installEntryLeaser is installFakeLeaser, and it also runs configure on each new leaser
+// before its first use. It returns the newest leaser.
+func installEntryLeaser(t *testing.T, lock *fakeLock, configure func(*fakeLeaser)) *atomic.Pointer[fakeLeaser] {
+	t.Helper()
+	var last atomic.Pointer[fakeLeaser]
+	prev := newLeaserFunc
+	newLeaserFunc = func(_ context.Context, _ S3Config, _ string, ttl time.Duration, owner string, _ *slog.Logger) (litestream.Leaser, error) {
+		if owner == "" {
+			owner = defaultOwnerBase()
+		}
+		f := &fakeLeaser{lock: lock, base: owner, ttl: ttl}
+		if configure != nil {
+			configure(f)
+		}
+		last.Store(f)
+		return f, nil
+	}
+	t.Cleanup(func() { newLeaserFunc = prev })
+	return &last
+}
+
+// stallAndProbe stalls a step of a writer entry for three entryTTL, or until ctx is
+// done. Every quarter of entryTTL a peer tries to acquire lock, and won counts the
+// acquires that succeed.
+func stallAndProbe(ctx context.Context, lock *fakeLock, won *atomic.Int64) {
+	peer := &fakeLeaser{lock: lock, base: "peer", ttl: entryTTL}
+	end := time.Now().Add(3 * entryTTL)
+	for time.Now().Before(end) {
+		if sleepCtx(ctx, entryTTL/4) != nil {
+			return
+		}
+		if _, err := peer.AcquireLease(context.Background()); err == nil {
+			won.Add(1)
+		}
+	}
+}
+
+// lockOwner returns the owner of the lock, or "" when no lease holds it.
+func lockOwner(lock *fakeLock) string {
+	lock.mu.Lock()
+	defer lock.mu.Unlock()
+	if lock.lease == nil {
+		return ""
+	}
+	return lock.lease.Owner
+}
+
+// openEntryWriter opens the instance "node" as a writer over localPath with entryTTL.
+func openEntryWriter(localPath, replicaDir string, role Role, migrations ...string) (*DB, error) {
+	return Open(context.Background(), Config{
+		LocalPath:  localPath,
+		BackupTo:   replicaDir,
+		Role:       role,
+		Owner:      "node",
+		LeaseTTL:   entryTTL,
+		Migrations: append([]string{itemsSchema}, migrations...),
+	})
+}
+
+// openEntryFollower opens the instance "node" as a follower that promotes only through
+// TryPromote, so a test decides when its writer entry runs.
+func openEntryFollower(t *testing.T, replicaDir string, migrations ...string) *DB {
+	t.Helper()
+	db, err := Open(context.Background(), Config{
+		LocalPath:         filepath.Join(t.TempDir(), "node.sqlite3"),
+		BackupTo:          replicaDir,
+		Role:              RoleFollower,
+		Owner:             "node",
+		LeaseTTL:          entryTTL,
+		OnDemandPromotion: true,
+		Migrations:        append([]string{itemsSchema}, migrations...),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// newFilledReplica returns a replica that holds the row "v1", with the lock free.
+func newFilledReplica(t *testing.T) string {
+	t.Helper()
+	replicaDir := "file://" + t.TempDir()
+	writeAsPeer(t, replicaDir, "v1")
+	return replicaDir
+}
+
+// assertLeads checks that db leads, reads want, and writes.
+func assertLeads(t *testing.T, db *DB, want string) {
+	t.Helper()
+	if !db.IsLeader() {
+		t.Fatal("the instance does not lead after its writer entry")
+	}
+	if got := strings.Join(itemNames(t, db), ","); got != want {
+		t.Fatalf("the writer reads %q, want %q", got, want)
+	}
+	if _, err := db.ExecContext(context.Background(), `INSERT INTO items (name) VALUES ('node')`); err != nil {
+		t.Fatalf("the writer cannot write: %v", err)
+	}
+}
+
+func TestOpenDirectSlowRestoreKeepsLease(t *testing.T) {
+	// A restore at Open that takes three LeaseTTL keeps the lease: a peer that tries to
+	// acquire meanwhile gets LeaseExistsError, and Open leads afterwards.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	replicaDir := newFilledReplica(t)
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	writeUnprovenFile(t, localPath, "stale") // no proof, so the entry restores
+	var won atomic.Int64
+	installRestoreHook(t, func(ctx context.Context) { stallAndProbe(ctx, lock, &won) })
+
+	db, err := openEntryWriter(localPath, replicaDir, RoleWriter)
+	if err != nil {
+		t.Fatalf("Open with a slow restore: %v", err)
+	}
+	defer db.Close()
+	if n := won.Load(); n != 0 {
+		t.Fatalf("a peer acquired the lease %d times during the restore", n)
+	}
+	assertLeads(t, db, "v1")
+}
+
+func TestPromoteSlowRestoreKeepsLease(t *testing.T) {
+	// The same at a promotion: its rebuild takes three LeaseTTL and keeps the lease.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	db := openEntryFollower(t, newFilledReplica(t))
+	var won atomic.Int64
+	installRestoreHook(t, func(ctx context.Context) { stallAndProbe(ctx, lock, &won) })
+
+	if ok, err := db.TryPromote(context.Background()); !ok || err != nil {
+		t.Fatalf("TryPromote with a slow restore = (%v, %v), want (true, nil)", ok, err)
+	}
+	if n := won.Load(); n != 0 {
+		t.Fatalf("a peer acquired the lease %d times during the restore", n)
+	}
+	assertLeads(t, db, "v1")
+}
+
+func TestOpenDirectSlowMigrationKeepsLease(t *testing.T) {
+	// A migration at Open that takes three LeaseTTL keeps the lease.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	var won atomic.Int64
+	installMigrationHook(t, func() { stallAndProbe(context.Background(), lock, &won) })
+
+	db, err := openEntryWriter(filepath.Join(t.TempDir(), "node.sqlite3"), "file://"+t.TempDir(), RoleWriter, hookMigration)
+	if err != nil {
+		t.Fatalf("Open with a slow migration: %v", err)
+	}
+	defer db.Close()
+	if n := won.Load(); n != 0 {
+		t.Fatalf("a peer acquired the lease %d times during the migration", n)
+	}
+	assertLeads(t, db, "")
+}
+
+func TestPromoteSlowReplicationStartKeepsLease(t *testing.T) {
+	// A start of replication at a promotion that takes three LeaseTTL keeps the lease.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	db := openEntryFollower(t, newFilledReplica(t))
+	var won atomic.Int64
+	installStoreRecorder(t, func(ctx context.Context) { stallAndProbe(ctx, lock, &won) })
+
+	if ok, err := db.TryPromote(context.Background()); !ok || err != nil {
+		t.Fatalf("TryPromote with a slow start of replication = (%v, %v), want (true, nil)", ok, err)
+	}
+	if n := won.Load(); n != 0 {
+		t.Fatalf("a peer acquired the lease %d times during the start of replication", n)
+	}
+	assertLeads(t, db, "v1")
+}
+
+// entryPhase replaces the lock during one step of a writer entry.
+type entryPhase struct {
+	name string
+	// install makes the step replace the lock with replace, and then stall.
+	install func(t *testing.T, replace func()) *storeRecorder
+}
+
+// entryPhases are the four steps of a writer entry in which a peer replaces the lock.
+// Each step stalls after the replacement for half of entryTTL, so the keeper sees it.
+// The sidecar write blocks for a whole entryTTL, as a sync that hangs.
+var entryPhases = []entryPhase{
+	{"restore", func(t *testing.T, replace func()) *storeRecorder {
+		installRestoreHook(t, func(ctx context.Context) { replace(); _ = sleepCtx(ctx, entryTTL/2) })
+		return installStoreRecorder(t, nil)
+	}},
+	{"sidecar write", func(t *testing.T, replace func()) *storeRecorder {
+		installSyncDirHook(t, func() { replace(); time.Sleep(entryTTL) })
+		return installStoreRecorder(t, nil)
+	}},
+	{"replication start", func(t *testing.T, replace func()) *storeRecorder {
+		return installStoreRecorder(t, func(ctx context.Context) { replace(); _ = sleepCtx(ctx, entryTTL/2) })
+	}},
+	{"migration", func(t *testing.T, replace func()) *storeRecorder {
+		installMigrationHook(t, func() { replace(); time.Sleep(entryTTL / 2) })
+		return installStoreRecorder(t, nil)
+	}},
+}
+
+// replaceOnce returns a func that replaces lock for "thief" at its first call only.
+func replaceOnce(lock *fakeLock) func() {
+	var once sync.Once
+	return func() { once.Do(func() { lock.steal("thief", time.Minute) }) }
+}
+
+func TestOpenDirectLockReplacedDuringEntryFails(t *testing.T) {
+	// A peer replaces the lock during the writer entry of Open. Open fails in every role
+	// with an error that wraps ErrLeaseNotHeld, no replication runs afterwards, and the
+	// lock of the peer stays.
+	for _, phase := range entryPhases {
+		for _, role := range []Role{RoleWriter, RoleAuto} {
+			t.Run(phase.name+"/"+role.String(), func(t *testing.T) {
+				lock := &fakeLock{}
+				installFakeLeaser(t, lock)
+				replicaDir := newFilledReplica(t)
+				localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+				writeUnprovenFile(t, localPath, "stale") // no proof, so the entry restores
+				installMigrationHook(t, func() {})
+				stores := phase.install(t, replaceOnce(lock))
+
+				db, err := openEntryWriter(localPath, replicaDir, role, hookMigration)
+				if err == nil {
+					db.Close()
+					t.Fatal("Open succeeded after a peer replaced the lock during its entry")
+				}
+				if !errors.Is(err, litestream.ErrLeaseNotHeld) {
+					t.Fatalf("Open = %v, want an error that wraps ErrLeaseNotHeld", err)
+				}
+				if n := stores.running(); n != 0 {
+					t.Fatalf("%d replication stores still run after the failed Open", n)
+				}
+				if owner := lockOwner(lock); !strings.HasPrefix(owner, "thief") {
+					t.Fatalf("the lock belongs to %q after the failed Open, want the peer", owner)
+				}
+			})
+		}
+	}
+}
+
+func TestPromoteLockReplacedDuringEntryStaysFollower(t *testing.T) {
+	// A peer replaces the lock during the writer entry of a promotion. The promotion
+	// fails with an error that wraps ErrLeaseNotHeld, and the instance stays a read-only
+	// follower that serves reads, with no replication.
+	for _, phase := range entryPhases {
+		t.Run(phase.name, func(t *testing.T) {
+			lock := &fakeLock{}
+			installFakeLeaser(t, lock)
+			installMigrationHook(t, func() {}) // registered before the follower connects
+			db := openEntryFollower(t, newFilledReplica(t), hookMigration)
+			stores := phase.install(t, replaceOnce(lock))
+
+			ok, err := db.TryPromote(context.Background())
+			if ok || !errors.Is(err, litestream.ErrLeaseNotHeld) {
+				t.Fatalf("TryPromote = (%v, %v), want false and an error that wraps ErrLeaseNotHeld", ok, err)
+			}
+			if db.IsLeader() {
+				t.Fatal("IsLeader is true after the failed promotion")
+			}
+			if got := strings.Join(itemNames(t, db), ","); got != "v1" {
+				t.Fatalf("the follower reads %q after the failed promotion, want v1", got)
+			}
+			if _, err := db.ExecContext(context.Background(), `INSERT INTO items (name) VALUES ('nope')`); err == nil {
+				t.Fatal("the handle accepts writes after the failed promotion")
+			}
+			db.mu.Lock()
+			running := db.store != nil
+			db.mu.Unlock()
+			if running || stores.running() != 0 {
+				t.Fatal("replication still runs after the failed promotion")
+			}
+			if owner := lockOwner(lock); !strings.HasPrefix(owner, "thief") {
+				t.Fatalf("the lock belongs to %q after the failed promotion, want the peer", owner)
+			}
+		})
+	}
+}
+
+func TestOpenDirectBlockedRenewDuringRestoreFails(t *testing.T) {
+	// A renewal that blocks during the restore of Open stops the entry before the lease
+	// expires, and Open fails with an error that wraps ErrLeaseNotHeld.
+	lock := &fakeLock{}
+	leaser := installEntryLeaser(t, lock, nil)
+	replicaDir := newFilledReplica(t)
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	writeUnprovenFile(t, localPath, "stale")
+	var stoppedBeforeExpiry, stopped atomic.Bool
+	installRestoreHook(t, func(ctx context.Context) {
+		leaser.Load().renewBlocks.Store(true)
+		if sleepCtx(ctx, 3*entryTTL) == nil {
+			return // the entry did not stop
+		}
+		stopped.Store(true)
+		lock.mu.Lock()
+		expiresAt := lock.lease.ExpiresAt // the newest lease: no renewal succeeds after this
+		lock.mu.Unlock()
+		stoppedBeforeExpiry.Store(time.Now().Before(expiresAt))
+	})
+
+	db, err := openEntryWriter(localPath, replicaDir, RoleWriter)
+	if err == nil {
+		db.Close()
+		t.Fatal("Open succeeded while every renewal blocked")
+	}
+	if !stopped.Load() {
+		t.Fatal("the restore ran for three LeaseTTL: the blocked renewal did not stop the entry")
+	}
+	if !stoppedBeforeExpiry.Load() {
+		t.Fatal("the entry stopped after its lease expired")
+	}
+	if !errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("Open = %v, want an error that wraps ErrLeaseNotHeld", err)
+	}
+}
+
+func TestEntryErrorAfterRenewReleasesLock(t *testing.T) {
+	// An entry that fails after a renewal releases the newest lease, so the lock is gone.
+	// A failed migration returns its own error. A handoff whose first renewal returns
+	// late and whose second one fails releases the result of the first one.
+	for _, tc := range []struct {
+		name    string
+		promote bool
+		handoff bool
+	}{
+		{name: "open, migration fails"},
+		{name: "promotion, migration fails", promote: true},
+		{name: "open, second handoff renewal fails", handoff: true},
+		{name: "promotion, second handoff renewal fails", promote: true, handoff: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lock := &fakeLock{}
+			var armed atomic.Bool
+			var afterArm atomic.Int64
+			leaser := installEntryLeaser(t, lock, func(f *fakeLeaser) {
+				f.renewHook = func(int64) (time.Duration, error) {
+					if !armed.Load() {
+						return 0, nil
+					}
+					switch afterArm.Add(1) {
+					case 1:
+						return entryTTL * 6 / 10, nil // a late response: renew again
+					case 2:
+						return 0, errors.New("renew boom")
+					}
+					return 0, nil
+				}
+			})
+			migrations := []string{hookMigration}
+			if !tc.handoff {
+				migrations = append(migrations, `THIS IS NOT VALID SQL`)
+			}
+			installMigrationHook(t, func() {
+				// The keeper renewed before the failure.
+				waitFor(t, time.Second, func() bool { return leaser.Load().renewOK.Load() >= 1 }, "a renewal of the keeper")
+				if tc.handoff {
+					armAfterFreshRenewal(t, leaser.Load(), &armed)
+				}
+			})
+
+			var err error
+			if tc.promote {
+				db := openEntryFollower(t, "file://"+t.TempDir(), migrations...)
+				var ok bool
+				if ok, err = db.TryPromote(context.Background()); ok {
+					t.Fatal("TryPromote succeeded")
+				}
+				if db.IsLeader() {
+					t.Fatal("IsLeader is true after the failed promotion")
+				}
+			} else {
+				baseline := goroutineBaseline()
+				var db *DB
+				if db, err = openEntryWriter(filepath.Join(t.TempDir(), "node.sqlite3"), "file://"+t.TempDir(), RoleWriter, migrations...); err == nil {
+					db.Close()
+					t.Fatal("Open succeeded")
+				}
+				// The failed Open leaves no goroutine: no keeper, no store, no handle.
+				waitFor(t, 3*time.Second, func() bool {
+					runtime.GC()
+					return runtime.NumGoroutine() <= baseline
+				}, fmt.Sprintf("goroutines to return to the baseline %d", baseline))
+			}
+			switch {
+			case tc.handoff && (!errors.Is(err, litestream.ErrLeaseNotHeld) || !strings.Contains(err.Error(), "renew boom")):
+				t.Fatalf("the entry failed with %v, want the failed handoff renewal", err)
+			case !tc.handoff && (errors.Is(err, litestream.ErrLeaseNotHeld) || !strings.Contains(err.Error(), "migration 2")):
+				t.Fatalf("the entry failed with %v, want the error of the migration", err)
+			}
+			if tc.handoff && afterArm.Load() < 2 {
+				t.Fatalf("the handoff renewed %d times, want a second renewal", afterArm.Load())
+			}
+			if owner := lockOwner(lock); owner != "" {
+				t.Fatalf("the lock is still held by %q: the entry released an older lease", owner)
+			}
+		})
+	}
+}
+
+func TestFirstLoopRenewAfterEntrySucceeds(t *testing.T) {
+	// The keeper renews during a migration of one LeaseTTL, and the lease loop then
+	// renews the lease of the handoff: its first renewal succeeds, and nothing demotes.
+	for _, promote := range []bool{false, true} {
+		t.Run(map[bool]string{false: "open", true: "promotion"}[promote], func(t *testing.T) {
+			lock := &fakeLock{}
+			leaser := installEntryLeaser(t, lock, nil)
+			var slow atomic.Bool
+			installMigrationHook(t, func() {
+				if slow.Load() {
+					time.Sleep(entryTTL)
+				}
+			})
+			var demoted atomic.Bool
+			var db *DB
+			if promote {
+				db = openEntryFollower(t, newFilledReplica(t), hookMigration)
+				db.OnDemote(func(error) { demoted.Store(true) })
+				slow.Store(true)
+				if ok, err := db.TryPromote(context.Background()); !ok || err != nil {
+					t.Fatalf("TryPromote = (%v, %v), want (true, nil)", ok, err)
+				}
+			} else {
+				slow.Store(true)
+				var err error
+				if db, err = openEntryWriter(filepath.Join(t.TempDir(), "node.sqlite3"), "file://"+t.TempDir(), RoleWriter, hookMigration); err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				db.OnDemote(func(error) { demoted.Store(true) })
+			}
+			fl := leaser.Load()
+			after := fl.renewOK.Load()
+			waitFor(t, 2*entryTTL, func() bool { return fl.renewOK.Load() >= after+2 }, "two renewals of the lease loop")
+			// Stop the loop, so no renewal runs between the reads below.
+			db.loopCancel()
+			db.wg.Wait()
+			if demoted.Load() || !db.IsLeader() {
+				t.Fatal("the lease loop demoted after the writer entry")
+			}
+			db.mu.Lock()
+			etag := db.lease.ETag
+			db.mu.Unlock()
+			if want := lockETag(lock); etag != want {
+				t.Fatalf("the leader holds ETag %s, the lock has %s", etag, want)
+			}
+		})
+	}
+}
+
+func TestLoopDoesNotRenewBeforeHandoff(t *testing.T) {
+	// The lease loop ticks while a promotion runs. It does not renew before the handoff:
+	// while the renewal of the handoff runs, IsLeader is false and returns, because that
+	// renewal does not hold db.mu. No two renewals run at the same time.
+	lock := &fakeLock{}
+	var armed atomic.Bool
+	var entry atomic.Pointer[DB]
+	isLeader := make(chan bool, 1) // the answer of IsLeader during the handoff renewal
+	leaser := installEntryLeaser(t, lock, func(f *fakeLeaser) {
+		f.renewHook = func(int64) (time.Duration, error) {
+			if !armed.CompareAndSwap(true, false) {
+				return 0, nil
+			}
+			answer := make(chan bool, 1)
+			go func() { answer <- entry.Load().IsLeader() }()
+			select {
+			case l := <-answer:
+				isLeader <- l
+			case <-time.After(entryTTL / 3): // the safe renewal deadline is further away
+				close(isLeader) // IsLeader waits: the renewal holds db.mu
+			}
+			return 0, nil
+		}
+	})
+	installMigrationHook(t, func() { armAfterFreshRenewal(t, leaser.Load(), &armed) })
+	db := openEntryFollower(t, newFilledReplica(t), hookMigration)
+	entry.Store(db)
+
+	if ok, err := db.TryPromote(context.Background()); !ok || err != nil {
+		t.Fatalf("TryPromote = (%v, %v), want (true, nil)", ok, err)
+	}
+	select {
+	case l, answered := <-isLeader:
+		if !answered {
+			t.Fatal("IsLeader waited while the renewal of the handoff ran: the renewal holds db.mu")
+		}
+		if l {
+			t.Fatal("IsLeader was true while the renewal of the handoff ran")
+		}
+	default:
+		t.Fatal("the hook never saw the renewal of the handoff")
+	}
+	if n := leaser.Load().renewMaxInFlight.Load(); n != 1 {
+		t.Fatalf("%d renewals ran at the same time, want 1", n)
+	}
+}
+
+func TestSlowAcquireResponseKeepsLeaseOrFails(t *testing.T) {
+	// The response of the acquire arrives after four fifths of LeaseTTL. The entry then
+	// holds the lease without a gap, or fails with an error that wraps ErrLeaseNotHeld.
+	for _, frac := range []int{80, 90} {
+		t.Run(fmt.Sprintf("%d percent", frac), func(t *testing.T) {
+			lock := &fakeLock{}
+			probe := newPeerProbe(lock)
+			installEntryLeaser(t, lock, func(f *fakeLeaser) {
+				f.acquireDelay = entryTTL * time.Duration(frac) / 100
+				f.onAcquired = probe.start
+			})
+			stores := installStoreRecorder(t, nil)
+
+			db, err := openEntryWriter(filepath.Join(t.TempDir(), "node.sqlite3"), "file://"+t.TempDir(), RoleWriter)
+			if err != nil {
+				probe.finish()
+				if !errors.Is(err, litestream.ErrLeaseNotHeld) {
+					t.Fatalf("Open = %v, want success or an error that wraps ErrLeaseNotHeld", err)
+				}
+				if n := stores.running(); n != 0 {
+					t.Fatalf("%d replication stores still run after the failed Open", n)
+				}
+				return
+			}
+			defer db.Close()
+			time.Sleep(2 * entryTTL)
+			if n := probe.finish(); n != 0 {
+				t.Fatalf("a peer acquired the lease %d times while the entry succeeded", n)
+			}
+			if !db.IsLeader() {
+				t.Fatal("the writer demoted after a slow acquire response")
+			}
+		})
+	}
+}
+
+// peerProbe tries to acquire a lock as a peer every twentieth of entryTTL, from start to
+// finish, and counts the acquires that succeed.
+type peerProbe struct {
+	lock *fakeLock
+	once sync.Once
+	stop chan struct{}
+	done chan struct{}
+	ran  atomic.Bool
+	won  atomic.Int64
+}
+
+func newPeerProbe(lock *fakeLock) *peerProbe {
+	return &peerProbe{lock: lock, stop: make(chan struct{}), done: make(chan struct{})}
+}
+
+// start starts the probe. A start after finish does nothing.
+func (p *peerProbe) start() {
+	p.once.Do(func() {
+		p.ran.Store(true)
+		go p.run()
+	})
+}
+
+func (p *peerProbe) run() {
+	defer close(p.done)
+	peer := &fakeLeaser{lock: p.lock, base: "peer", ttl: entryTTL}
+	for {
+		select {
+		case <-p.stop:
+			return
+		case <-time.After(entryTTL / 20):
+		}
+		if _, err := peer.AcquireLease(context.Background()); err == nil {
+			p.won.Add(1)
+		}
+	}
+}
+
+// finish stops the probe and returns the number of acquires that succeeded.
+func (p *peerProbe) finish() int64 {
+	p.once.Do(func() {})
+	close(p.stop)
+	if p.ran.Load() {
+		<-p.done
+	}
+	return p.won.Load()
+}
+
+func TestSlowHandoffRenewalRenewsAgainOrFails(t *testing.T) {
+	// The response of the renewal of the handoff arrives late. With little time left
+	// before its safe renewal deadline, the entry renews again and holds the lease without
+	// a gap. With the deadline passed, the entry fails.
+	for _, tc := range []struct {
+		frac    int // the delay of the response, in percent of LeaseTTL
+		succeed bool
+	}{{60, true}, {90, false}} {
+		t.Run(fmt.Sprintf("%d percent", tc.frac), func(t *testing.T) {
+			const ttl = 1200 * time.Millisecond
+			lock := &fakeLock{}
+			var armed atomic.Bool
+			var afterArm atomic.Int64
+			probe := newPeerProbe(lock)
+			leaser := installEntryLeaser(t, lock, func(f *fakeLeaser) {
+				f.onAcquired = probe.start
+				f.renewHook = func(int64) (time.Duration, error) {
+					if !armed.Load() {
+						return 0, nil
+					}
+					if afterArm.Add(1) == 1 {
+						return ttl * time.Duration(tc.frac) / 100, nil
+					}
+					return 0, nil
+				}
+			})
+			installMigrationHook(t, func() { armAfterFreshRenewal(t, leaser.Load(), &armed) })
+			stores := installStoreRecorder(t, nil)
+
+			db, err := Open(context.Background(), Config{
+				LocalPath: filepath.Join(t.TempDir(), "node.sqlite3"), BackupTo: "file://" + t.TempDir(),
+				Role: RoleWriter, Owner: "node", LeaseTTL: ttl, Migrations: []string{itemsSchema, hookMigration},
+			})
+			if !tc.succeed {
+				probe.finish()
+				if err == nil {
+					db.Close()
+					t.Fatal("Open succeeded after the renewal of the handoff outlived its deadline")
+				}
+				if !errors.Is(err, litestream.ErrLeaseNotHeld) {
+					t.Fatalf("Open = %v, want an error that wraps ErrLeaseNotHeld", err)
+				}
+				if n := stores.running(); n != 0 {
+					t.Fatalf("%d replication stores still run after the failed Open", n)
+				}
+				return
+			}
+			if err != nil {
+				probe.finish()
+				t.Fatalf("Open: %v", err)
+			}
+			defer db.Close()
+			if n := afterArm.Load(); n < 2 {
+				t.Fatalf("the handoff renewed %d times, want a second renewal after the late response", n)
+			}
+			time.Sleep(2 * ttl)
+			if n := probe.finish(); n != 0 {
+				t.Fatalf("a peer acquired the lease %d times after the late handoff renewal", n)
+			}
+			if !db.IsLeader() {
+				t.Fatal("the writer demoted after the late handoff renewal")
+			}
+		})
+	}
+}
+
+// promoteAndClose runs TryPromote with ctx, calls Close once entered is closed, and checks
+// that Close returns, that the promotion ends with ErrClosed or a context error, and
+// that no goroutine stays behind.
+func promoteAndClose(t *testing.T, db *DB, lock *fakeLock, ctx context.Context, entered <-chan struct{}, baseline int) {
+	t.Helper()
+	type result struct {
+		ok  bool
+		err error
+	}
+	promoted := make(chan result, 1)
+	if ctx != nil {
+		go func() {
+			ok, err := db.TryPromote(ctx)
+			promoted <- result{ok, err}
+		}()
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the promotion never reached the step under test")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- db.Close() }()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not return during the promotion")
+	}
+	if ctx != nil {
+		select {
+		case r := <-promoted:
+			if r.ok || !(errors.Is(r.err, ErrClosed) || errors.Is(r.err, context.Canceled)) {
+				t.Fatalf("TryPromote = (%v, %v), want ErrClosed or a context error", r.ok, r.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("TryPromote did not return after Close")
+		}
+	}
+	if db.IsLeader() {
+		t.Fatal("IsLeader is true after Close")
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		runtime.GC()
+		return runtime.NumGoroutine() <= baseline
+	}, fmt.Sprintf("goroutines to return to the baseline %d", baseline))
+}
+
+// goroutineBaseline returns the number of goroutines after a collection.
+func goroutineBaseline() int {
+	runtime.GC()
+	return runtime.NumGoroutine()
+}
+
+func TestCloseDuringTryPromote(t *testing.T) {
+	// Close during a step of a TryPromote with a context that never ends: Close returns,
+	// the promotion returns ErrClosed or a context error, and the lock is free. The start
+	// of replication runs under db.mu, so Close must end the entry before it takes db.mu.
+	for _, step := range []string{"restore", "replication start"} {
+		t.Run(step, func(t *testing.T) {
+			lock := &fakeLock{}
+			installFakeLeaser(t, lock)
+			replicaDir := newFilledReplica(t)
+			baseline := goroutineBaseline()
+			db := openEntryFollower(t, replicaDir)
+			entered := make(chan struct{})
+			var once sync.Once
+			stall := func(ctx context.Context) {
+				once.Do(func() { close(entered) })
+				_ = sleepCtx(ctx, 10*time.Second)
+			}
+			if step == "restore" {
+				installRestoreHook(t, stall)
+			} else {
+				installStoreRecorder(t, stall)
+			}
+
+			promoteAndClose(t, db, lock, context.Background(), entered, baseline)
+			if owner := lockOwner(lock); owner != "" {
+				t.Fatalf("the lock is still held by %q after the cancelled promotion", owner)
+			}
+		})
+	}
+}
+
+func TestCloseDuringLoopPromote(t *testing.T) {
+	// Close during the restore of a promotion of the lease loop: Close returns, and no
+	// goroutine stays behind.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	replicaDir := newFilledReplica(t)
+	entered := make(chan struct{})
+	var once sync.Once
+	installRestoreHook(t, func(ctx context.Context) {
+		once.Do(func() { close(entered) })
+		_ = sleepCtx(ctx, 10*time.Second)
+	})
+	baseline := goroutineBaseline()
+	db, err := Open(context.Background(), Config{
+		LocalPath: filepath.Join(t.TempDir(), "node.sqlite3"), BackupTo: replicaDir,
+		Role: RoleFollower, Owner: "node", LeaseTTL: 300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	promoteAndClose(t, db, lock, nil, entered, baseline)
+}
+
+func TestCloseDuringBlockedAcquire(t *testing.T) {
+	// Close while a TryPromote waits in AcquireLease and the lease loop waits for
+	// promoteMu: Close returns, the promotion returns ErrClosed or a context error, and
+	// no goroutine stays behind.
+	lock := &fakeLock{}
+	lock.steal("other", time.Minute) // the loop's own acquires fail at once
+	installFakeLeaser(t, lock)
+	baseline := goroutineBaseline()
+	db, err := Open(context.Background(), Config{
+		LocalPath: filepath.Join(t.TempDir(), "node.sqlite3"), BackupTo: "file://" + t.TempDir(),
+		Role: RoleFollower, Owner: "node", LeaseTTL: 300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	go func() {
+		time.Sleep(300 * time.Millisecond) // three ticks: the loop now waits for promoteMu
+		close(entered)
+	}()
+	promoteAndClose(t, db, lock, context.WithValue(context.Background(), blockAcquireKey{}, true), entered, baseline)
 }
