@@ -1002,22 +1002,19 @@ func (db *DB) rebuildLocalFromReplica(ctx context.Context) error {
 	}
 
 	// Empty-replica case: restoreDBFunc returns nil without creating tmp when the
-	// replica has no data yet (a fresh bucket). Fall back to a clean local reset so
-	// a first promote against an empty replica yields a writable empty DB.
+	// replica has no data yet (a fresh bucket). Create the empty database at tmp, so
+	// a first promote against an empty replica yields a writable empty DB, and take
+	// the same replace as a restore. A failure here leaves the live files untouched.
 	if _, err := os.Stat(tmp); os.IsNotExist(err) {
-		if err := removeLocalDBFiles(path); err != nil {
-			return fmt.Errorf("s3lite: rebuild: clear local files: %w", err)
+		if err := precreateWAL(ctx, tmp); err != nil {
+			return fmt.Errorf("s3lite: rebuild: create empty database: %w", err)
 		}
-		if err := removeLitestreamMeta(path); err != nil {
-			return fmt.Errorf("s3lite: rebuild: clear litestream state: %w", err)
-		}
-		return precreateWAL(ctx, path)
 	} else if err != nil {
 		return fmt.Errorf("s3lite: rebuild: stat temp: %w", err)
 	}
 
-	// Restore populated tmp. Only now tear down the old files and rename the fresh
-	// copy into place. A crash between the remove and the rename leaves no local
+	// tmp holds the new database. Only now tear down the old files and rename the
+	// fresh copy into place. A crash between the remove and the rename leaves no local
 	// file, which the next Open restores from the replica — already safe.
 	if err := removeLocalDBFiles(path); err != nil {
 		return fmt.Errorf("s3lite: rebuild: clear local files: %w", err)

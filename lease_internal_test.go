@@ -1873,6 +1873,53 @@ func TestPromoteFreshBucketEmptyReplica(t *testing.T) {
 	}
 }
 
+func TestPromoteEmptyReplicaCancelledKeepsLocalFile(t *testing.T) {
+	// A promotion against an empty replica that is cancelled after the restore found no
+	// data must keep the serving local file. The empty database is built at the
+	// temporary path, so the live file is replaced only once that database exists.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	localPath := filepath.Join(t.TempDir(), "follower.sqlite3")
+	writeUnprovenFile(t, localPath, "kept")
+
+	db, err := Open(ctx, Config{
+		LocalPath:         localPath,
+		BackupTo:          "file://" + t.TempDir(), // empty: nothing ever synced here
+		Role:              RoleFollower,
+		Owner:             "follower",
+		LeaseTTL:          time.Minute,
+		OnDemandPromotion: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	promoteCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	prev := restoreDBFunc
+	restoreDBFunc = func(ctx context.Context, cfg replicaConfig, url, dest string, logger *slog.Logger, onProgress func(applied, total int64)) error {
+		err := prev(ctx, cfg, url, dest, logger, onProgress)
+		cancel() // the restore found an empty replica; the caller gives up now
+		return err
+	}
+	t.Cleanup(func() { restoreDBFunc = prev })
+
+	if ok, err := db.TryPromote(promoteCtx); ok || err == nil {
+		t.Fatalf("TryPromote = (%v, %v), want a failure from the cancelled context", ok, err)
+	}
+	if db.IsLeader() {
+		t.Fatal("a cancelled promotion must leave a follower")
+	}
+	if got := strings.Join(itemNames(t, db), ","); got != "kept" {
+		t.Fatalf("the follower serves %q after the cancelled promotion, want kept", got)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES ('nope')`); err == nil {
+		t.Fatal("a cancelled promotion must leave the handle read-only")
+	}
+}
+
 func TestGenerationResetsOnCleanHandoff(t *testing.T) {
 	// Generation is NOT a durable cross-handoff fencing token, and this test makes
 	// that loud and intentional. It increases across takeovers only while the lock
