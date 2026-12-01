@@ -18,8 +18,9 @@ build of s3lite needs nothing else: the copy is a part of the module
 - `patches/`: the patch files, one for each row of the ledger below.
 - The ledger tests, which the patch files add.
 
-Every Go file of the copy starts with a notice line that names the tag and says that
-s3lite changed the file. The header comments of the upstream files stay in place.
+Every Go file of the copy starts with a notice line that names the tag. On a file from
+upstream, the notice says that s3lite changed the file. On a ledger test, it says that
+s3lite wrote the file. The header comments of the upstream files stay in place.
 
 The copy changes only through `scripts/vendor-litestream.sh`:
 

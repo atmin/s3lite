@@ -1,4 +1,4 @@
-// From litestream v0.5.18, changed by s3lite: see internal/litestream/UPSTREAM.
+// Written by s3lite as a ledger test of its copy of litestream v0.5.18: see internal/litestream/patches/.
 
 package litestream_test
 

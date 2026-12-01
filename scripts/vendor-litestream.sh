@@ -95,10 +95,15 @@ for p in "$dest"/patches/*.patch; do
 done
 
 # 4. Add the notice to every Go file. The blank line keeps the notice out of the
-# package documentation.
+# package documentation. A patch file adds its ledger test as ledger_<n>_test.go,
+# which s3lite wrote, so that file gets a notice that says so.
 find "$out" -name '*.go' | while IFS= read -r f; do
+	case ${f##*/} in
+	ledger_*_test.go) notice_line="// Written by s3lite as a ledger test of its copy of litestream $tag: see internal/litestream/patches/." ;;
+	*) notice_line="// From litestream $tag, changed by s3lite: see internal/litestream/UPSTREAM." ;;
+	esac
 	{
-		printf '// From litestream %s, changed by s3lite: see internal/litestream/UPSTREAM.\n\n' "$tag"
+		printf '%s\n\n' "$notice_line"
 		cat "$f"
 	} >"$f.new"
 	mv "$f.new" "$f"
