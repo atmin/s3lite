@@ -5686,3 +5686,184 @@ func TestOpenRestoreThenPeerWriteRestoresAgain(t *testing.T) {
 	}
 	finishNode(t, db, replicaDir, "p1", "p2")
 }
+
+// --- A published refresh ends the former tenure (#9) -------------------------------------
+
+// assertFormerTenureState checks whether the lease generation, the clean marker and the
+// litestream state of localPath are present.
+func assertFormerTenureState(t *testing.T, localPath string, wantLeaseGen, wantMarker, wantMeta bool) {
+	t.Helper()
+	for _, c := range []struct {
+		what string
+		path string
+		want bool
+	}{
+		{"lease generation", localPath + ".leasegen", wantLeaseGen},
+		{"clean marker", localPath + ".cleanshutdown", wantMarker},
+		{"litestream state", litestreamMetaPath(localPath), wantMeta},
+	} {
+		_, err := os.Stat(c.path)
+		if got := err == nil; got != c.want {
+			t.Fatalf("%s present = %v, want %v (stat error %v)", c.what, got, c.want, err)
+		}
+	}
+}
+
+// openFormerLeader opens the instance "node" over localPath as a writer, inserts names,
+// and returns it.
+func openFormerLeader(t *testing.T, localPath, replicaDir string, names ...string) *DB {
+	t.Helper()
+	ctx := context.Background()
+	db, err := Open(ctx, Config{
+		LocalPath: localPath, BackupTo: replicaDir, Role: RoleWriter,
+		Owner: "node", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return db
+}
+
+// openPeerWriter opens a writer "peer" on a new local path that keeps the lease, inserts
+// names, and syncs them.
+func openPeerWriter(t *testing.T, replicaDir string, names ...string) *DB {
+	t.Helper()
+	ctx := context.Background()
+	p, err := Open(ctx, Config{
+		LocalPath: filepath.Join(t.TempDir(), "peer.sqlite3"), BackupTo: replicaDir,
+		Role: RoleWriter, Owner: "peer", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerInsert(t, p, names...)
+	return p
+}
+
+// peerInsert inserts names on a writer and syncs them to the replica.
+func peerInsert(t *testing.T, p *DB, names ...string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, n := range names {
+		if _, err := p.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFollowerRefreshClearsFormerTenureState(t *testing.T) {
+	// A former leader that refreshes as a follower publishes the replica over its file.
+	// The publish removes the lease generation, the clean marker and the litestream state,
+	// because they describe the replaced file.
+	installFakeLeaser(t, &fakeLock{})
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	if err := openFormerLeader(t, localPath, replicaDir, "a1").Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertFormerTenureState(t, localPath, true, true, true)
+	peer := openPeerWriter(t, replicaDir, "b1")
+	defer peer.Close()
+
+	f := openKeptFollower(t, localPath, replicaDir)
+	defer f.Close()
+	if advanced, err := f.Refresh(ctx); err != nil || !advanced {
+		t.Fatalf("Refresh = (%v, %v), want (true, nil)", advanced, err)
+	}
+	assertFormerTenureState(t, localPath, false, false, false)
+}
+
+func TestOpenDirectRefreshedFormerLeaderRestores(t *testing.T) {
+	// A former leader refreshed as a follower, so its file is a kept copy. A peer that
+	// took the lease after a clean release writes and crashes, so the next lease
+	// generation is one above the generation that the former leader recorded. The
+	// refresh removed that record, so the former leader proves its file by the sidecar,
+	// finds it behind, and restores instead of resuming.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	if err := openFormerLeader(t, localPath, replicaDir, "a1").Close(); err != nil { // generation 1, released
+		t.Fatal(err)
+	}
+	peer := openPeerWriter(t, replicaDir, "b1") // generation 1 again
+
+	f := openKeptFollower(t, localPath, replicaDir)
+	if advanced, err := f.Refresh(ctx); err != nil || !advanced {
+		t.Fatalf("Refresh = (%v, %v), want (true, nil)", advanced, err)
+	}
+	assertFormerTenureState(t, localPath, false, false, false)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	peerInsert(t, peer, "b2")
+	simulateCrash(t, peer)
+	lock.expire() // the next acquire takes generation 2
+
+	restoreN := installRestoreCounter(t)
+	db := openNodeWriter(t, localPath, replicaDir, Config{})
+	if g := db.Generation(); g != 2 {
+		t.Fatalf("test setup: the former leader took generation %d, want 2", g)
+	}
+	assertWriterEntry(t, db, restoreN.Load(), 1)
+	if got := strings.Join(itemNames(t, db), ","); got != "a1,b1,b2" {
+		t.Fatalf("after the restore the writer reads %s, want a1,b1,b2", got)
+	}
+	finishNode(t, db, replicaDir, "a1", "b1", "b2")
+}
+
+func TestFailedCopyKeepsFormerTenureState(t *testing.T) {
+	// A crashed former leader reopens as a follower. A refresh whose copy fails must
+	// leave its lease generation and litestream state untouched.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	a := openFormerLeader(t, localPath, replicaDir, "a1")
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ExecContext(ctx, `INSERT INTO items (name) VALUES ('a2')`); err != nil { // the unshipped tail
+		t.Fatal(err)
+	}
+	simulateCrash(t, a)
+	lock.expire()
+	peer := openPeerWriter(t, replicaDir, "b1")
+	defer peer.Close()
+
+	f, err := Open(ctx, Config{
+		LocalPath: localPath, BackupTo: replicaDir, Role: RoleAuto,
+		Owner: "node", LeaseTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.IsLeader() {
+		t.Fatal("the reopen must be a follower while the peer holds the lease")
+	}
+	assertFormerTenureState(t, localPath, true, false, true)
+
+	fail := installCopyFailSwitch(t)
+	fail.Store(true)
+	peerInsert(t, peer, "b2")
+	if _, err := f.Refresh(ctx); err == nil || !strings.Contains(err.Error(), "copy follow file") {
+		t.Fatalf("Refresh error = %v, want a failed copy", err)
+	}
+	assertFormerTenureState(t, localPath, true, false, true)
+	if g := readLeaseGen(localPath + ".leasegen"); g != 1 {
+		t.Fatalf("the lease generation reads %d after a failed copy, want 1", g)
+	}
+}

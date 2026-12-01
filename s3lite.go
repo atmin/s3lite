@@ -473,7 +473,7 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 	if restoreFrom != "" {
 		if _, err := os.Stat(cfg.LocalPath); os.IsNotExist(err) {
 			// A position sidecar beside a missing file belongs to a file that is gone.
-			if err := removeReplicaPos(db.replicaPosPath()); err != nil {
+			if err := removeSidecar(db.replicaPosPath()); err != nil {
 				return nil, err
 			}
 			// A restore from the followed replica records the position that the restored
@@ -671,7 +671,7 @@ func (db *DB) openWriterLocked(ctx context.Context) error {
 	// Every writable open passes here, the leader and the unleased writer alike. Local
 	// writes make the position sidecar false, so it goes before the migrations and the
 	// writes of the caller.
-	if err := removeReplicaPos(db.replicaPosPath()); err != nil {
+	if err := removeSidecar(db.replicaPosPath()); err != nil {
 		return err
 	}
 	if err := db.ensureHandleLocked(); err != nil {

@@ -740,7 +740,7 @@ func (db *DB) promote(ctx context.Context, lease *litestream.Lease) error {
 	swapErr := db.connector.swapFiles(false, func() error {
 		// The swap makes the handle writable, so the position sidecar goes first, while
 		// the gate still holds back every connection.
-		if err := removeReplicaPos(db.replicaPosPath()); err != nil {
+		if err := removeSidecar(db.replicaPosPath()); err != nil {
 			return err
 		}
 		if needRestore {
@@ -874,6 +874,20 @@ func (db *DB) publishFollowFile(ctx context.Context, followPath string, reached 
 	// and it is behind the new file, never ahead of it.
 	if err := os.Truncate(db.replicaPosPath(), 0); err != nil && !os.IsNotExist(err) {
 		db.logger.Warn("s3lite: publish: emptying the replica position failed", "error", err)
+	}
+
+	// End the former tenure. The lease generation, the clean marker and the litestream
+	// state describe the file that the publish replaces, so they go before it does. From
+	// here on the file is a kept copy, and openDirectNeedsRestore proves it by its
+	// position sidecar. A failure stops the publish while the live files are untouched.
+	if err := removeSidecar(db.leaseGenPath()); err != nil {
+		return fmt.Errorf("s3lite: publish: %w", err)
+	}
+	if err := removeSidecar(db.cleanShutdownPath()); err != nil {
+		return fmt.Errorf("s3lite: publish: %w", err)
+	}
+	if err := removeLitestreamMeta(path); err != nil {
+		return fmt.Errorf("s3lite: publish: clear litestream state: %w", err)
 	}
 
 	// Copy succeeded. Only now tear down the old files and rename the fresh copy into
@@ -1153,26 +1167,27 @@ func (db *DB) cleanShutdownPath() string { return db.cfg.LocalPath + ".cleanshut
 // publish, and every writable open removes it. See INVARIANTS.md #6 and #9.
 func (db *DB) replicaPosPath() string { return db.cfg.LocalPath + ".replicapos" }
 
-// removeReplicaPos removes the position sidecar at path. It first empties the sidecar
-// and syncs it, so a power loss cannot bring back a position after a local write: the
-// sidecar is then absent or empty, and both prove nothing. A missing sidecar is no error.
-func removeReplicaPos(path string) error {
+// removeSidecar removes a proof sidecar at path: the position sidecar, the lease
+// generation or the clean marker. It first empties the sidecar and syncs it, so a power
+// loss cannot bring back a proof that no longer holds. Each of the three reads an empty
+// file as no proof. A missing sidecar is no error.
+func removeSidecar(path string) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("s3lite: empty replica position: %w", err)
+		return fmt.Errorf("s3lite: empty %s: %w", filepath.Base(path), err)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("s3lite: sync replica position: %w", err)
+		return fmt.Errorf("s3lite: sync %s: %w", filepath.Base(path), err)
 	}
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("s3lite: close replica position: %w", err)
+		return fmt.Errorf("s3lite: close %s: %w", filepath.Base(path), err)
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("s3lite: remove replica position: %w", err)
+		return fmt.Errorf("s3lite: remove %s: %w", filepath.Base(path), err)
 	}
 	return nil
 }
@@ -1239,8 +1254,8 @@ func litestreamMetaPath(path string) string {
 // removeLitestreamMeta deletes litestream's meta directory for path, discarding the
 // recorded local replication position (the L0 LTX files db.Pos() resumes from).
 //
-// Only the restore paths call it, and only because they discard this machine's local
-// lineage in favour of the replica's. Left in place, that stale position can sit ahead
+// Only the restore paths and a follower's publish call it, and only because they discard
+// this machine's local lineage in favour of the replica's. Left in place, that stale position can sit ahead
 // of the restored replica; litestream's next writer would then ship the discarded
 // lineage's tail back over the replica (litestream currently masks this by
 // re-snapshotting when its verify sees the WAL no longer matches the stale L0, but that
