@@ -226,15 +226,39 @@ func TestEncryptedClientSingleFrameObject(t *testing.T) {
 	}
 }
 
+// objectID names one object of a replica.
+type objectID struct {
+	level            int
+	minTXID, maxTXID ltx.TXID
+}
+
+func (o objectID) String() string {
+	return fmt.Sprintf("L%d %s-%s", o.level, o.minTXID, o.maxTXID)
+}
+
+// flakyEvent is one open of an object, or one drop of a stream that an open returned.
+// For an open, offset and size are the arguments of the call. For a drop, they are
+// the arguments of the open that returned the stream.
+type flakyEvent struct {
+	drop         bool
+	id           objectID
+	offset, size int64
+}
+
 // flakyClient wraps a replica client and truncates the body of the first n reads of
 // an object, which is exactly the failure ResumableReader exists for: a provider
-// closing an idle connection mid-object.
+// closing an idle connection mid-object. When only is set, it cuts reads of that
+// object alone, and no read of another object uses up a cut. It records every open
+// and every drop in order, so that a test can tell a drop that happened from a drop
+// that the data was too small to reach.
 type flakyClient struct {
 	litestream.ReplicaClient
 	mu     sync.Mutex
 	dropAt int64 // bytes to deliver before cutting the stream
 	drops  int   // how many more opens to cut
+	only   *objectID
 	opens  int
+	events []flakyEvent
 }
 
 func (c *flakyClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
@@ -242,13 +266,19 @@ func (c *flakyClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTX
 	if err != nil {
 		return nil, err
 	}
+	id := objectID{level, minTXID, maxTXID}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.opens++
+	c.events = append(c.events, flakyEvent{id: id, offset: offset, size: size})
 	// Only cut full-body reads; a header fetch (a small bounded range) is left alone.
-	if c.drops > 0 && size == 0 {
+	if c.drops > 0 && size == 0 && (c.only == nil || *c.only == id) {
 		c.drops--
-		return &cuttingReadCloser{rc: rc, left: c.dropAt}, nil
+		return &cuttingReadCloser{rc: rc, left: c.dropAt, onDrop: func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.events = append(c.events, flakyEvent{drop: true, id: id, offset: offset, size: size})
+		}}, nil
 	}
 	return rc, nil
 }
@@ -259,14 +289,28 @@ func (c *flakyClient) openCount() int {
 	return c.opens
 }
 
-// cuttingReadCloser delivers left bytes then reports a connection drop.
+// eventLog returns a copy of the opens and the drops, in the order they happened.
+func (c *flakyClient) eventLog() []flakyEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]flakyEvent(nil), c.events...)
+}
+
+// cuttingReadCloser delivers left bytes then reports a connection drop. It calls
+// onDrop, if set, once, at the first read that reports it.
 type cuttingReadCloser struct {
-	rc   io.ReadCloser
-	left int64
+	rc      io.ReadCloser
+	left    int64
+	onDrop  func()
+	dropped bool
 }
 
 func (r *cuttingReadCloser) Read(p []byte) (int, error) {
 	if r.left <= 0 {
+		if !r.dropped && r.onDrop != nil {
+			r.dropped = true
+			r.onDrop()
+		}
 		return 0, errors.New("connection reset by peer")
 	}
 	if int64(len(p)) > r.left {
@@ -286,6 +330,14 @@ func (r *cuttingReadCloser) Close() error { return r.rc.Close() }
 //
 // This is the path that makes whole-object sealing impossible: recovery reopens at an
 // arbitrary *plaintext* offset and expects a seamless byte stream from there.
+//
+// The test builds the replica so that the size of its objects does not depend on
+// timing: it writes every row in one transaction, with padding that does not
+// compress, and syncs before the close. The restore plan then holds one object of
+// several frames, and the test cuts only that object. A drop point inside a frame
+// delivers no byte of that frame, so the restore resumes at offset zero. A drop point
+// past the first frame leaves a whole frame behind, so the restore resumes later in
+// the object.
 func TestEncryptedRestoreResumesThroughDroppedConnections(t *testing.T) {
 	ctx := context.Background()
 	key := testKey(0xa3)
@@ -301,15 +353,53 @@ func TestEncryptedRestoreResumesThroughDroppedConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Enough rows that a snapshot spans several 64 KiB frames.
-	for i := 0; i < 4000; i++ {
-		if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`,
-			fmt.Sprintf("row-%06d-padding-padding-padding", i)); err != nil {
+	// One transaction makes one LTX object, whenever the sync ticks fall. The padding
+	// is pseudo-random because the LTX encoder compresses its pages.
+	const rows = 4000
+	rnd := rand.New(rand.NewPCG(1, 2))
+	padding := make([]byte, 96)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < rows; i++ {
+		for j := range padding {
+			padding[j] = byte(rnd.Uint32())
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, padding); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
+	}
+
+	// Name the object to cut: the largest object of the restore plan.
+	planClient, err := newReplicaClient(replicaConfig{}, replicaURL) // unwrapped backend
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := litestream.CalcRestorePlan(ctx, newEncryptedClient(planClient, key, false), 0, time.Time{}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("calculate the restore plan: %v", err)
+	}
+	var target *objectID
+	var targetSize int64
+	for _, info := range plan {
+		if info.Size > targetSize {
+			targetSize = info.Size
+			target = &objectID{info.Level, info.MinTXID, info.MaxTXID}
+		}
+	}
+	if target == nil || targetSize < 3*encFrameSize {
+		t.Fatalf("the restore plan must select an object of at least %d bytes (3 frames) so that every drop point lands inside it, and the largest has %d bytes (%d objects in the plan)",
+			3*encFrameSize, targetSize, len(plan))
 	}
 
 	for _, dropAt := range []int64{1, encFrameSize / 2, encFrameSize, encFrameSize + 7, 2 * encFrameSize} {
@@ -318,7 +408,7 @@ func TestEncryptedRestoreResumesThroughDroppedConnections(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			flaky := &flakyClient{ReplicaClient: inner, dropAt: dropAt, drops: 3}
+			flaky := &flakyClient{ReplicaClient: inner, dropAt: dropAt, drops: 3, only: target}
 			client := newEncryptedClient(flaky, key, false)
 
 			dest := filepath.Join(t.TempDir(), "restored.sqlite3")
@@ -328,8 +418,37 @@ func TestEncryptedRestoreResumesThroughDroppedConnections(t *testing.T) {
 			if err := replica.Restore(ctx, opt); err != nil {
 				t.Fatalf("restore through dropped connections: %v", err)
 			}
-			if flaky.openCount() < 2 {
-				t.Fatalf("the restore should have reopened at least once, got %d opens", flaky.openCount())
+
+			// A drop happened in the named object, and the restore opened that object
+			// again after it. Opens of the header (a bounded range) do not count.
+			var drops, reopens int
+			var reopenedAt []int64
+			for _, e := range flaky.eventLog() {
+				switch {
+				case e.drop && e.id != *target:
+					t.Fatalf("a drop in %v, but the test cuts only %v", e.id, target)
+				case e.drop:
+					drops++
+				case drops > 0 && e.id == *target && e.size == 0:
+					reopens++
+					reopenedAt = append(reopenedAt, e.offset)
+				}
+			}
+			if drops == 0 {
+				t.Fatalf("no drop happened in %v (%d bytes) at drop point %d", target, targetSize, dropAt)
+			}
+			if reopens == 0 {
+				t.Fatalf("%d drops in %v, but the restore never opened it again", drops, target)
+			}
+			if dropAt == 2*encFrameSize {
+				// Whole frames arrived before the drop, so some reopen starts past byte zero.
+				var past bool
+				for _, off := range reopenedAt {
+					past = past || off > 0
+				}
+				if !past {
+					t.Fatalf("reopens of %v at offsets %v: want one above zero, as a whole frame arrived before the drop", target, reopenedAt)
+				}
 			}
 
 			fresh, err := Open(ctx, Config{LocalPath: dest})
@@ -341,8 +460,8 @@ func TestEncryptedRestoreResumesThroughDroppedConnections(t *testing.T) {
 			if err := fresh.QueryRowContext(ctx, `SELECT count(*) FROM items`).Scan(&n); err != nil {
 				t.Fatal(err)
 			}
-			if n != 4000 {
-				t.Fatalf("restored %d rows, want 4000", n)
+			if n != rows {
+				t.Fatalf("restored %d rows, want %d", n, rows)
 			}
 		})
 	}
