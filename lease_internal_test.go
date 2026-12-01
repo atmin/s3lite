@@ -241,13 +241,18 @@ func TestCloseBoundedOnUnreachableReplica(t *testing.T) {
 	// A leased writer whose s3 replica is unreachable must still Close within
 	// ShutdownSyncTimeout rather than hang on the final flush. A fake lease lets
 	// Open reach the writer state without real S3, and a precreated DB makes Open
-	// skip restore-from-replica — leaving only the replication endpoint dead.
+	// skip restore-from-replica. The replica becomes unreachable after a successful
+	// writer entry: during Open the probe reports an empty replica, so the file with
+	// no proof resumes as a first writer. After Open only the dead endpoint is left.
 	installFakeLeaser(t, &fakeLock{})
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "db.sqlite3")
 	if err := precreateWAL(ctx, path); err != nil {
 		t.Fatal(err)
 	}
+	prevProbe := replicaLatestTXIDFunc
+	replicaLatestTXIDFunc = func(context.Context, litestream.ReplicaClient) (ltx.TXID, error) { return 0, nil }
+	t.Cleanup(func() { replicaLatestTXIDFunc = prevProbe })
 
 	db, err := Open(ctx, Config{
 		LocalPath:           path,
@@ -265,6 +270,7 @@ func TestCloseBoundedOnUnreachableReplica(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	replicaLatestTXIDFunc = prevProbe // from here the replica is unreachable for every path
 	if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES ('x')`); err != nil {
 		t.Fatal(err)
 	}
@@ -5406,4 +5412,277 @@ func TestNewFollowerSeesWriteBetweenRestoreAndSeed(t *testing.T) {
 	if n := countItems(t, f); n != 2 {
 		t.Fatalf("after the first Refresh the follower sees %d rows, want 2", n)
 	}
+}
+
+// --- A file with no lease generation proves that it is current before it leads (#9) -----
+
+// writeAsPeer opens a writer on a new local path, inserts names, and closes cleanly, so
+// the replica advances and the lease is free again.
+func writeAsPeer(t *testing.T, replicaDir string, names ...string) {
+	t.Helper()
+	ctx := context.Background()
+	p, err := Open(ctx, Config{
+		LocalPath: filepath.Join(t.TempDir(), "peer.sqlite3"), BackupTo: replicaDir,
+		Role: RoleWriter, Owner: "peer", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		if _, err := p.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeUnprovenFile creates a local database at path outside s3lite, with one row.
+func writeUnprovenFile(t *testing.T, path, name string) {
+	t.Helper()
+	ctx := context.Background()
+	local, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	for _, q := range []string{`PRAGMA journal_mode=WAL`, itemsSchema} {
+		if _, err := local.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := local.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// openNodeWriter opens the instance "node" over localPath as RoleAuto, inserts its own
+// row, and returns it. It fails the test when the instance does not lead.
+func openNodeWriter(t *testing.T, localPath, replicaDir string, cfg Config) *DB {
+	t.Helper()
+	cfg.LocalPath, cfg.BackupTo, cfg.Role, cfg.Owner, cfg.LeaseTTL = localPath, replicaDir, RoleAuto, "node", time.Minute
+	cfg.Migrations = []string{itemsSchema}
+	db, err := Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !db.IsLeader() {
+		t.Fatal("the instance must take the free lease at Open")
+	}
+	return db
+}
+
+// itemNames returns the names in items, in id order.
+func itemNames(t *testing.T, db *DB) []string {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(), `SELECT name FROM items ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, n)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// assertWriterEntry checks the restore count and the outcome of a writer entry at Open.
+func assertWriterEntry(t *testing.T, db *DB, restores int64, wantRestores int64) {
+	t.Helper()
+	if restores != wantRestores {
+		t.Fatalf("restoreDBFunc was called %d times, want %d", restores, wantRestores)
+	}
+	out, ok := db.LastPromoteOutcome()
+	if !ok || out.Restored != (wantRestores > 0) {
+		t.Fatalf("LastPromoteOutcome = %+v ok=%v, want Restored=%v", out, ok, wantRestores > 0)
+	}
+}
+
+// finishNode inserts the row of node, closes it, and checks that a new instance
+// restores exactly want from the replica.
+func finishNode(t *testing.T, db *DB, replicaDir string, want ...string) {
+	t.Helper()
+	if _, err := db.ExecContext(context.Background(), `INSERT INTO items (name) VALUES ('node')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, "node")
+	if got := restoreNames(t, context.Background(), replicaDir); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("a new instance restores %v, want %v", got, want)
+	}
+}
+
+func TestOpenDirectKeptCopyStaleRestores(t *testing.T) {
+	// A kept copy takes the lease at Open after a peer wrote. Its sidecar is behind the
+	// replica, so Open restores before it leads.
+	installFakeLeaser(t, &fakeLock{})
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	writeAsPeer(t, replicaDir, "p1")
+	if err := openKeptFollower(t, localPath, replicaDir).Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeAsPeer(t, replicaDir, "p2")
+
+	restoreN := installRestoreCounter(t)
+	db := openNodeWriter(t, localPath, replicaDir, Config{})
+	assertWriterEntry(t, db, restoreN.Load(), 1)
+	if got := strings.Join(itemNames(t, db), ","); got != "p1,p2" {
+		t.Fatalf("after the restore the writer reads %s, want p1,p2", got)
+	}
+	finishNode(t, db, replicaDir, "p1", "p2")
+}
+
+func TestOpenDirectKeptCopyCurrentResumes(t *testing.T) {
+	// A kept copy whose sidecar equals the replica position takes the lease at Open and
+	// resumes in place.
+	installFakeLeaser(t, &fakeLock{})
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	writeAsPeer(t, replicaDir, "p1")
+	if err := openKeptFollower(t, localPath, replicaDir).Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restoreN := installRestoreCounter(t)
+	db := openNodeWriter(t, localPath, replicaDir, Config{})
+	assertWriterEntry(t, db, restoreN.Load(), 0)
+	finishNode(t, db, replicaDir, "p1")
+}
+
+func TestOpenDirectKeptCopyOfEmptyReplicaRestores(t *testing.T) {
+	// A follower kept a copy of an empty replica, so its sidecar holds 0. A peer then
+	// wrote. The kept copy takes the lease at Open and restores.
+	installFakeLeaser(t, &fakeLock{})
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	if err := openKeptFollower(t, localPath, replicaDir).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if pos, ok := replicaPos(localPath); !ok || pos != 0 {
+		t.Fatalf("test setup: replica position = (%d, %v), want (0, true)", pos, ok)
+	}
+	writeAsPeer(t, replicaDir, "p1")
+
+	restoreN := installRestoreCounter(t)
+	db := openNodeWriter(t, localPath, replicaDir, Config{})
+	assertWriterEntry(t, db, restoreN.Load(), 1)
+	finishNode(t, db, replicaDir, "p1")
+}
+
+func TestOpenDirectKeptCopyProbeFailureRestores(t *testing.T) {
+	// A kept copy is current, but the probe at Open fails. Without the proof Open restores.
+	installFakeLeaser(t, &fakeLock{})
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	writeAsPeer(t, replicaDir, "p1")
+	if err := openKeptFollower(t, localPath, replicaDir).Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	prev := replicaLatestTXIDFunc
+	replicaLatestTXIDFunc = func(context.Context, litestream.ReplicaClient) (ltx.TXID, error) {
+		return 0, errors.New("probe boom")
+	}
+	t.Cleanup(func() { replicaLatestTXIDFunc = prev })
+	restoreN := installRestoreCounter(t)
+	logBuf := &syncBuffer{}
+	db := openNodeWriter(t, localPath, replicaDir, Config{
+		Logger: slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+	})
+	assertWriterEntry(t, db, restoreN.Load(), 1)
+	if !strings.Contains(logBuf.String(), "probe boom") {
+		t.Fatalf("the failed probe must be logged; log was:\n%s", logBuf.String())
+	}
+	finishNode(t, db, replicaDir, "p1")
+}
+
+func TestOpenDirectUnprovenFileOnEmptyReplicaResumes(t *testing.T) {
+	// A local file with no sidecar and no lease generation takes the lease at Open over an
+	// empty replica. It is a first writer, so it resumes in place.
+	installFakeLeaser(t, &fakeLock{})
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	writeUnprovenFile(t, localPath, "local")
+
+	restoreN := installRestoreCounter(t)
+	db := openNodeWriter(t, localPath, replicaDir, Config{})
+	assertWriterEntry(t, db, restoreN.Load(), 0)
+	finishNode(t, db, replicaDir, "local")
+}
+
+func TestOpenDirectUnprovenFileOnFilledReplicaRestores(t *testing.T) {
+	// A local file with no sidecar and no lease generation takes the lease at Open over a
+	// replica that holds transactions. Nothing proves the file current, so Open restores.
+	installFakeLeaser(t, &fakeLock{})
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	writeAsPeer(t, replicaDir, "p1")
+	writeUnprovenFile(t, localPath, "local")
+
+	restoreN := installRestoreCounter(t)
+	db := openNodeWriter(t, localPath, replicaDir, Config{})
+	assertWriterEntry(t, db, restoreN.Load(), 1)
+	if got := strings.Join(itemNames(t, db), ","); got != "p1" {
+		t.Fatalf("after the restore the writer reads %s, want p1", got)
+	}
+	finishNode(t, db, replicaDir, "p1")
+}
+
+func TestOpenRestoreThenPeerWriteRestoresAgain(t *testing.T) {
+	// A peer writes between the restore of a missing file and the lease of the same Open.
+	// The restored file is behind its sidecar's replica, so Open restores again before it
+	// leads. The peer writes and releases in the last progress callback of the restore.
+	installFakeLeaser(t, &fakeLock{})
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	peer, err := Open(ctx, Config{
+		LocalPath: filepath.Join(t.TempDir(), "peer.sqlite3"), BackupTo: replicaDir,
+		Role: RoleWriter, Owner: "peer", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.ExecContext(ctx, `INSERT INTO items (name) VALUES ('p1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+	var peerErr error
+	restoreN := installRestoreCounter(t)
+	db := openNodeWriter(t, filepath.Join(t.TempDir(), "node.sqlite3"), replicaDir, Config{
+		OnRestoreProgress: func(applied, total int64) {
+			if total == 0 || applied < total {
+				return
+			}
+			once.Do(func() {
+				if _, peerErr = peer.ExecContext(ctx, `INSERT INTO items (name) VALUES ('p2')`); peerErr == nil {
+					peerErr = peer.Close() // ships p2 and frees the lease
+				}
+			})
+		},
+	})
+	once.Do(func() {}) // orders the read of peerErr after the callback
+	if peerErr != nil {
+		t.Fatalf("peer write: %v", peerErr)
+	}
+	assertWriterEntry(t, db, restoreN.Load(), 1)
+	if got := strings.Join(itemNames(t, db), ","); got != "p1,p2" {
+		t.Fatalf("after the second restore the writer reads %s, want p1,p2", got)
+	}
+	finishNode(t, db, replicaDir, "p1", "p2")
 }

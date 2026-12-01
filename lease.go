@@ -1068,17 +1068,34 @@ func (db *DB) cleanMarkerResumeOK(ctx context.Context) bool {
 // an advanced replica, or an unreadable replica — restores, discarding a possibly-forked
 // local history in favour of the replica lineage.
 //
-// A local file with no recorded lease generation was never a leased leader on this
-// machine, so it is not a returning writer that could have forked from a successor's
-// takeover — it is a fresh or externally-seeded start. That resumes in place, today's
-// behaviour: it keeps fresh deploys unchanged (Item 1) and, crucially, lets a first
-// writer Open against a momentarily-unreachable replica instead of hanging on a restore.
-// Divergence for a brought-in, non-provenance file stays out of scope (the lease, not
-// this guard, is the multi-writer boundary).
+// A local file with no recorded lease generation must prove that it is current before
+// it leads. Such a file is a kept copy of a follower, a file that Open just restored, or
+// a file from outside. A proof needs the replica position:
+//   - A position sidecar equal to the latest replica position resumes in place.
+//   - No readable sidecar and an empty replica also resumes: this is a first writer.
+//   - Every other case restores, and so does a failed probe. So a file without a lease
+//     generation cannot take the lease while the replica is unreachable.
 func (db *DB) openDirectNeedsRestore(ctx context.Context, lease *litestream.Lease) bool {
 	persisted := readLeaseGen(db.leaseGenPath())
 	if persisted == 0 {
-		return false
+		pos, posOK := readCleanShutdown(db.replicaPosPath())
+		latest, err := db.latestReplicaTXID(ctx)
+		switch {
+		case err != nil:
+			db.logger.Warn("s3lite: open will restore; replica probe failed for a file with no lease generation", "error", err)
+			return true
+		case posOK && pos == latest:
+			db.logger.Info("s3lite: open resuming in place; the local file holds the latest replica position",
+				"txid", uint64(pos))
+			return false
+		case !posOK && latest == 0:
+			db.logger.Info("s3lite: open resuming in place; the replica is empty (first writer)")
+			return false
+		default:
+			db.logger.Warn("s3lite: open will restore; no proof that the local file holds the latest replica position",
+				"replica_pos_ok", posOK, "replica_pos", uint64(pos), "replica_txid", uint64(latest))
+			return true
+		}
 	}
 	if lease.Generation == persisted+1 {
 		db.logger.Info("s3lite: open resuming in place (self-succession); keeping local committed tail",

@@ -458,10 +458,9 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 	leased := db.leaser != nil
 
 	// Whether the local file already existed at Open, captured before the
-	// restore-if-missing and precreateWAL blocks below (both can create it). The
-	// Open-direct fork guard (openDirectNeedsRestore) only applies when a leased writer
-	// resumes a pre-existing local file; a fresh restore/create is the replica lineage by
-	// construction and needs no guard.
+	// restore-if-missing and precreateWAL blocks below (both can create it). A follower
+	// seeds its refresh position from it (seedRefreshPos), and a writer entry reports it
+	// (LastPromoteOutcome).
 	_, statErr := os.Stat(cfg.LocalPath)
 	localExisted := statErr == nil
 
@@ -542,17 +541,17 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 			return nil, err // RoleWriter: surface LeaseExistsError; both: surface others
 		}
 		// Open-direct fork guard: acquiring here (the prior lease had already expired)
-		// would otherwise resume the existing local file unconditionally. If a successor
-		// could have taken over and forked the replica lineage since our tenure, restore
-		// over the local file before becoming leader; a clean/self-succession restart
-		// resumes in place. See openDirectNeedsRestore and INVARIANTS.md #9.
+		// would otherwise resume the local file unconditionally. If a successor could have
+		// taken over and forked the replica lineage since our tenure, or a peer wrote after
+		// the restore above, restore over the local file before becoming leader; a proven
+		// file resumes in place. See openDirectNeedsRestore and INVARIANTS.md #9.
 		//
 		// A first-ever writer entry (no prior local file — restored from the shared
 		// replica above, or freshly created) reads as restored, erring the same
 		// conservative direction as the guard: the local bytes are the replica lineage,
 		// not a resumed tail. See LastPromoteOutcome.
 		restored := !localExisted
-		if localExisted && db.openDirectNeedsRestore(ctx, lease) {
+		if db.openDirectNeedsRestore(ctx, lease) {
 			if err := db.restoreLocalFromReplica(ctx); err != nil {
 				_ = db.leaser.ReleaseLease(ctx, lease)
 				return nil, err
