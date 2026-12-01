@@ -671,7 +671,7 @@ func (db *DB) refreshFollowerOnce(ctx context.Context) (bool, error) {
 	}
 
 	swapErr := db.connector.swapFiles(true, func() error { // stays read-only
-		return db.publishFollowFile(ctx, db.followPath())
+		return db.publishFollowFile(ctx, db.followPath(), reached)
 	})
 	if swapErr != nil {
 		// The publish is atomic: on failure the live files are untouched, so the
@@ -715,6 +715,11 @@ func (db *DB) promote(ctx context.Context, lease *litestream.Lease) error {
 	// never replaced: superseded follower connections are dropped from the pool once
 	// the generation advances, and any handle a caller cached stays valid.
 	swapErr := db.connector.swapFiles(false, func() error {
+		// The swap makes the handle writable, so the position sidecar goes first, while
+		// the gate still holds back every connection.
+		if err := removeReplicaPos(db.replicaPosPath()); err != nil {
+			return err
+		}
 		if needRestore {
 			return db.rebuildLocalFromReplica(ctx)
 		}
@@ -824,7 +829,11 @@ func (db *DB) followPath() string { return db.cfg.LocalPath + ".follow" }
 // and runs inside the connector gate (via refreshFollowerOnce) so no query observes a
 // half-copied database. The follow file itself is left in place as the incremental
 // base for the next tick.
-func (db *DB) publishFollowFile(ctx context.Context, followPath string) error {
+//
+// The position sidecar is never ahead of the local file. So the publish empties it
+// before it replaces the file, syncs the directory after the rename, and only then
+// records reached, the position of the published copy.
+func (db *DB) publishFollowFile(ctx context.Context, followPath string, reached ltx.TXID) error {
 	path := db.cfg.LocalPath
 	tmp := path + ".restoring"
 
@@ -838,6 +847,12 @@ func (db *DB) publishFollowFile(ctx context.Context, followPath string) error {
 		return fmt.Errorf("s3lite: publish: copy follow file: %w", err)
 	}
 
+	// An empty sidecar proves nothing. If the emptying fails, the old position stays,
+	// and it is behind the new file, never ahead of it.
+	if err := os.Truncate(db.replicaPosPath(), 0); err != nil && !os.IsNotExist(err) {
+		db.logger.Warn("s3lite: publish: emptying the replica position failed", "error", err)
+	}
+
 	// Copy succeeded. Only now tear down the old files and rename the fresh copy into
 	// place. A crash between the remove and the rename leaves no local file, which the
 	// next Open restores from the replica — already safe.
@@ -847,7 +862,22 @@ func (db *DB) publishFollowFile(ctx context.Context, followPath string) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("s3lite: publish: rename temp into place: %w", err)
 	}
-	return precreateWAL(ctx, path)
+	if err := precreateWAL(ctx, path); err != nil {
+		return err
+	}
+
+	// Record the position only after the rename is durable. Without a directory sync
+	// the sidecar stays empty.
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		if !errors.Is(err, errDirSyncUnsupported) {
+			db.logger.Warn("s3lite: publish: syncing the directory failed; the replica position stays empty", "error", err)
+		}
+		return nil
+	}
+	if err := writeCleanShutdown(db.replicaPosPath(), reached); err != nil {
+		db.logger.Warn("s3lite: publish: writing the replica position failed", "error", err)
+	}
+	return nil
 }
 
 // copyFile copies src to dst (creating/truncating dst) and fsyncs dst, so the
@@ -1074,6 +1104,41 @@ func (db *DB) restoreLocalFromReplica(ctx context.Context) error {
 // clean restart (the replica has not advanced since) and resume in place instead of
 // re-downloading the whole database. See openDirectNeedsRestore and INVARIANTS.md #9.
 func (db *DB) cleanShutdownPath() string { return db.cfg.LocalPath + ".cleanshutdown" }
+
+// replicaPosPath is the position sidecar of a follower's local file. It holds one TXID
+// of the BackupTo replica, in the format of the clean-shutdown marker. It proves that
+// the replica produced the local file, that the file holds every transaction up to that
+// TXID, and that no local write followed. An absent or unreadable sidecar proves
+// nothing. Open writes it after a restore from BackupTo, a refresh writes it after a
+// publish, and every writable open removes it. See INVARIANTS.md #6 and #9.
+func (db *DB) replicaPosPath() string { return db.cfg.LocalPath + ".replicapos" }
+
+// removeReplicaPos removes the position sidecar at path. It first empties the sidecar
+// and syncs it, so a power loss cannot bring back a position after a local write: the
+// sidecar is then absent or empty, and both prove nothing. A missing sidecar is no error.
+func removeReplicaPos(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("s3lite: empty replica position: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("s3lite: sync replica position: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("s3lite: close replica position: %w", err)
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("s3lite: remove replica position: %w", err)
+	}
+	return nil
+}
+
+// errDirSyncUnsupported reports a platform that cannot sync a directory.
+var errDirSyncUnsupported = errors.New("s3lite: this platform cannot sync a directory")
 
 // writeCleanShutdown durably records the replica TXID a clean Close synced to. A torn or
 // partial write is harmless: readCleanShutdown treats an unparseable value as absent,

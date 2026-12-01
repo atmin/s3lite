@@ -473,8 +473,29 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 	}
 	if restoreFrom != "" {
 		if _, err := os.Stat(cfg.LocalPath); os.IsNotExist(err) {
+			// A position sidecar beside a missing file belongs to a file that is gone.
+			if err := removeReplicaPos(db.replicaPosPath()); err != nil {
+				return nil, err
+			}
+			// A restore from the followed replica records the position that the restored
+			// file holds. The probe runs first, so the file holds at least that position.
+			var pos ltx.TXID
+			posOK := false
+			if leased && restoreFrom == cfg.BackupTo {
+				var perr error
+				if pos, perr = db.latestReplicaTXID(ctx); perr != nil {
+					db.logger.Warn("s3lite: probing the replica before the restore failed; the restored file gets no replica position", "error", perr)
+				} else {
+					posOK = true
+				}
+			}
 			if err := restoreDB(ctx, cfg.replica(), restoreFrom, cfg.LocalPath, db.logger, cfg.OnRestoreProgress); err != nil {
 				return nil, err
+			}
+			if posOK {
+				if err := writeCleanShutdown(db.replicaPosPath(), pos); err != nil {
+					db.logger.Warn("s3lite: writing the replica position failed", "error", err)
+				}
 			}
 		}
 	}
@@ -648,6 +669,12 @@ func (db *DB) ensureHandleLocked() error {
 // into place; here we only flip the mode and migrate. The caller must hold db.mu
 // (or be in single-threaded Open).
 func (db *DB) openWriterLocked(ctx context.Context) error {
+	// Every writable open passes here, the leader and the unleased writer alike. Local
+	// writes make the position sidecar false, so it goes before the migrations and the
+	// writes of the caller.
+	if err := removeReplicaPos(db.replicaPosPath()); err != nil {
+		return err
+	}
 	if err := db.ensureHandleLocked(); err != nil {
 		return err
 	}

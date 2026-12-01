@@ -4829,3 +4829,300 @@ func TestCrashedLeaderStaysEagerUnderOnDemand(t *testing.T) {
 		t.Fatalf("recovered tail did not replicate: fresh restore has %d rows, want 5", got)
 	}
 }
+
+// --- The position sidecar of a follower's local file (INVARIANTS.md #6 and #9) -----------
+
+// replicaPos reads the position sidecar beside localPath.
+func replicaPos(localPath string) (ltx.TXID, bool) {
+	return readCleanShutdown(localPath + ".replicapos")
+}
+
+// installCopyFailSwitch routes advanceFollowFileFunc through a switch. Once the flag is
+// set, the real advance runs and its follow file is then removed, so the publish of the
+// refresh fails at the copy.
+func installCopyFailSwitch(t *testing.T) *atomic.Bool {
+	t.Helper()
+	var fail atomic.Bool
+	prev := advanceFollowFileFunc
+	advanceFollowFileFunc = func(ctx context.Context, cfg replicaConfig, url, followPath string, target ltx.TXID) (ltx.TXID, error) {
+		reached, err := prev(ctx, cfg, url, followPath, target)
+		if err == nil && fail.Load() {
+			if rerr := removeLocalDBFiles(followPath); rerr != nil {
+				return 0, rerr
+			}
+		}
+		return reached, err
+	}
+	t.Cleanup(func() { advanceFollowFileFunc = prev })
+	return &fail
+}
+
+func TestFollowerRestoreWritesReplicaPos(t *testing.T) {
+	// A follower that restores a missing local file from BackupTo records the replica
+	// position that the file holds. A restore from another RestoreFrom, or after a failed
+	// probe, records none, and no stale sidecar of a former file survives either.
+	cases := []struct {
+		name       string
+		other      bool // restore from a RestoreFrom other than BackupTo
+		probeFails bool
+		wantPos    bool
+	}{
+		{name: "restore from BackupTo", wantPos: true},
+		{name: "restore from another RestoreFrom", other: true},
+		{name: "restore after a failed probe", probeFails: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var restoreFrom string
+			if tc.other {
+				// An unleased writer fills another replica, before any fake leaser exists.
+				otherDir := t.TempDir()
+				w, err := Open(ctx, Config{
+					LocalPath:  filepath.Join(t.TempDir(), "other.sqlite3"),
+					BackupTo:   "file://" + otherDir,
+					Migrations: []string{itemsSchema},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.ExecContext(ctx, `INSERT INTO items (name) VALUES ('other')`); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				restoreFrom = "file://" + otherDir
+			}
+			replicaDir, insert := startIncrementalLeader(t)
+			insert("v1")
+			want, err := probeReplicaTXID(ctx, "file://"+replicaDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			localPath := filepath.Join(t.TempDir(), "follower.sqlite3")
+			if err := writeCleanShutdown(localPath+".replicapos", 999); err != nil { // a former file's sidecar
+				t.Fatal(err)
+			}
+			if tc.probeFails {
+				prev := replicaLatestTXIDFunc
+				replicaLatestTXIDFunc = func(context.Context, litestream.ReplicaClient) (ltx.TXID, error) {
+					return 0, errors.New("probe boom")
+				}
+				t.Cleanup(func() { replicaLatestTXIDFunc = prev })
+			}
+			f, err := Open(ctx, Config{
+				LocalPath: localPath, BackupTo: "file://" + replicaDir, RestoreFrom: restoreFrom,
+				Role: RoleFollower, Owner: "follower", LeaseTTL: time.Minute,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+
+			var n int
+			if err := f.QueryRowContext(ctx, `SELECT count(*) FROM items`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 1 {
+				t.Fatalf("the restored follower has %d rows, want 1", n)
+			}
+			pos, ok := replicaPos(localPath)
+			if tc.wantPos && (!ok || pos != want) {
+				t.Fatalf("replica position = (%d, %v), want (%d, true)", pos, ok, want)
+			}
+			if !tc.wantPos && ok {
+				t.Fatalf("replica position = %d, want none", pos)
+			}
+		})
+	}
+}
+
+func TestFollowerRefreshWritesReplicaPos(t *testing.T) {
+	// A refresh that publishes records the position that it reached.
+	ctx := context.Background()
+	replicaDir, insert := startIncrementalLeader(t)
+	insert("v1")
+	localPath := filepath.Join(t.TempDir(), "follower.sqlite3")
+	f, err := Open(ctx, Config{
+		LocalPath: localPath, BackupTo: "file://" + replicaDir,
+		Role: RoleFollower, Owner: "follower", LeaseTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	insert("v2")
+	if advanced, err := f.Refresh(ctx); err != nil || !advanced {
+		t.Fatalf("Refresh = (%v, %v), want (true, nil)", advanced, err)
+	}
+	want, err := probeReplicaTXID(ctx, "file://"+replicaDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, ok := replicaPos(localPath)
+	if runtime.GOOS == "windows" { // no directory sync, so no position
+		if ok {
+			t.Fatalf("replica position on Windows = %d, want an unreadable sidecar", pos)
+		}
+		return
+	}
+	if !ok || pos != want {
+		t.Fatalf("replica position = (%d, %v), want (%d, true)", pos, ok, want)
+	}
+}
+
+func TestFailedCopyKeepsReplicaPos(t *testing.T) {
+	// A publish that fails at the copy leaves the old position with the old file.
+	ctx := context.Background()
+	replicaDir, insert := startIncrementalLeader(t)
+	insert("v1")
+	localPath := filepath.Join(t.TempDir(), "follower.sqlite3")
+	f, err := Open(ctx, Config{
+		LocalPath: localPath, BackupTo: "file://" + replicaDir,
+		Role: RoleFollower, Owner: "follower", LeaseTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	before, ok := replicaPos(localPath)
+	if !ok {
+		t.Fatal("the restored follower has no replica position")
+	}
+
+	fail := installCopyFailSwitch(t)
+	fail.Store(true)
+	insert("v2")
+	if _, err := f.Refresh(ctx); err == nil || !strings.Contains(err.Error(), "copy follow file") {
+		t.Fatalf("Refresh error = %v, want a failed copy", err)
+	}
+	if after, ok := replicaPos(localPath); !ok || after != before {
+		t.Fatalf("replica position after a failed copy = (%d, %v), want (%d, true)", after, ok, before)
+	}
+}
+
+func TestFailedPublishLeavesEmptyReplicaPos(t *testing.T) {
+	// A publish that fails after the sidecar is emptied leaves a sidecar that proves
+	// nothing. A non-empty directory at the -txid path makes the replace fail.
+	ctx := context.Background()
+	replicaDir, insert := startIncrementalLeader(t)
+	insert("v1")
+	localPath := filepath.Join(t.TempDir(), "follower.sqlite3")
+	f, err := Open(ctx, Config{
+		LocalPath: localPath, BackupTo: "file://" + replicaDir,
+		Role: RoleFollower, Owner: "follower", LeaseTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, ok := replicaPos(localPath); !ok {
+		t.Fatal("the restored follower has no replica position")
+	}
+
+	if err := os.MkdirAll(filepath.Join(localPath+"-txid", "obstruction"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	insert("v2")
+	if _, err := f.Refresh(ctx); err == nil || !strings.Contains(err.Error(), "clear local files") {
+		t.Fatalf("Refresh error = %v, want a failed replace", err)
+	}
+	if pos, ok := replicaPos(localPath); ok {
+		t.Fatalf("replica position after a failed publish = %d, want an unreadable sidecar", pos)
+	}
+}
+
+func TestWritableOpenRemovesReplicaPos(t *testing.T) {
+	// Every writable open removes the position sidecar, because local writes make it false.
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		open func(t *testing.T, localPath string) *DB
+	}{
+		{
+			name: "Open as a leader",
+			open: func(t *testing.T, localPath string) *DB {
+				installFakeLeaser(t, &fakeLock{})
+				if err := precreateWAL(ctx, localPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeCleanShutdown(localPath+".replicapos", 0); err != nil {
+					t.Fatal(err)
+				}
+				db, err := Open(ctx, Config{
+					LocalPath: localPath, BackupTo: "file://" + t.TempDir(), Role: RoleWriter,
+					Owner: "node", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return db
+			},
+		},
+		{
+			name: "a promotion",
+			open: func(t *testing.T, localPath string) *DB {
+				replicaDir := "file://" + t.TempDir()
+				installFakeLeaser(t, &fakeLock{})
+				w, err := Open(ctx, Config{
+					LocalPath: filepath.Join(t.TempDir(), "writer.sqlite3"), BackupTo: replicaDir,
+					Role: RoleWriter, Owner: "writer", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f, err := Open(ctx, Config{
+					LocalPath: localPath, BackupTo: replicaDir, Role: RoleFollower,
+					Owner: "node", LeaseTTL: time.Minute,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := replicaPos(localPath); !ok {
+					t.Fatal("test setup: the restored follower has no replica position")
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if promoted, err := f.TryPromote(ctx); err != nil || !promoted {
+					t.Fatalf("TryPromote = (%v, %v), want (true, nil)", promoted, err)
+				}
+				return f
+			},
+		},
+		{
+			name: "an unleased writer",
+			open: func(t *testing.T, localPath string) *DB {
+				if err := precreateWAL(ctx, localPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeCleanShutdown(localPath+".replicapos", 0); err != nil {
+					t.Fatal(err)
+				}
+				db, err := Open(ctx, Config{
+					LocalPath: localPath, BackupTo: "file://" + t.TempDir(), Migrations: []string{itemsSchema},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return db
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+			db := tc.open(t, localPath)
+			defer db.Close()
+			if !db.IsLeader() {
+				t.Fatal("the instance must be the writer")
+			}
+			if _, err := os.Stat(localPath + ".replicapos"); !os.IsNotExist(err) {
+				t.Fatalf("a writable open left the replica position sidecar: stat error %v", err)
+			}
+		})
+	}
+}
