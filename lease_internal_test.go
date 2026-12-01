@@ -159,6 +159,8 @@ type fakeLeaser struct {
 	renewMaxInFlight atomic.Int64
 	// renewOK counts the renewals that returned a lease.
 	renewOK atomic.Int64
+	// blockedLease is a copy of the lease that the first blocked renewal received.
+	blockedLease atomic.Pointer[litestream.Lease]
 }
 
 // blockAcquireKey marks a context whose AcquireLease blocks until the context is done.
@@ -227,6 +229,7 @@ func (f *fakeLeaser) RenewLease(ctx context.Context, l *litestream.Lease) (*lite
 		// A renew into a network black hole: S3 requests have no overall response
 		// timeout, so the call returns nothing until the caller's ctx is done. This
 		// is the hazard item 1 fences against — the renew must not outlive its lease.
+		f.blockedLease.CompareAndSwap(nil, cloneLease(l))
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -1501,22 +1504,35 @@ func TestBlockingRenewDemotesBeforeExpiry(t *testing.T) {
 	}
 	defer db.Close()
 
-	// Block every renew from the first tick on (the first tick is TTL/3 ≈ 200ms
-	// away, so setting this now beats it): the held lease never advances, so the
-	// ExpiresAt we capture is exactly the one the blocking renew must beat.
-	db.leaser.(*fakeLeaser).renewBlocks.Store(true)
-	db.mu.Lock()
-	expiresAt := db.lease.ExpiresAt
-	db.mu.Unlock()
-
 	cached := db.DB
+	fl := db.leaser.(*fakeLeaser)
 	demotedAt := make(chan time.Time, 1)
-	db.OnDemote(func(error) { demotedAt <- time.Now() })
+	// Register the callback before the renewals block, so that no demotion can
+	// happen without it. The callback runs after the demotion fenced the handle, and
+	// before the lease loop goes on as a follower. It holds the lock for a minute, so
+	// that the loop cannot acquire the lock when the lease expires, and cannot promote
+	// and make the handle writable again before the last assertion of this test.
+	db.OnDemote(func(error) {
+		lock.hold(time.Minute)
+		demotedAt <- time.Now()
+	})
+
+	// Block every renew from the first tick on (the first tick is TTL/3 ≈ 200ms
+	// away, so setting this now beats it). The held lease never advances after that,
+	// so the lease that the first blocked renew received has exactly the ExpiresAt
+	// that the demotion must beat. The test reads the expiry from that lease, not
+	// from the handle: a renewal that began before the block may still advance the
+	// lease of the handle.
+	fl.renewBlocks.Store(true)
 
 	select {
 	case at := <-demotedAt:
-		if !at.Before(expiresAt) {
-			t.Fatalf("demoted at %v, not before lease expiry %v: the fence fired too late, so two writers could overlap", at, expiresAt)
+		blocked := fl.blockedLease.Load()
+		if blocked == nil {
+			t.Fatal("the writer demoted, but no renew was blocked")
+		}
+		if !at.Before(blocked.ExpiresAt) {
+			t.Fatalf("demoted at %v, not before lease expiry %v: the fence fired too late, so two writers could overlap", at, blocked.ExpiresAt)
 		}
 	case <-time.After(ttl + time.Second):
 		t.Fatal("writer never demoted while its renew hung: the loop stalled past expiry")
