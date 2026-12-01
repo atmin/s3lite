@@ -5,10 +5,14 @@ package s3lite_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -561,6 +565,147 @@ func TestLeaseStealFencesWriterS3(t *testing.T) {
 	}
 	if _, err := loser.ExecContext(ctx, `INSERT INTO items (name) VALUES ('nope')`); err == nil {
 		t.Fatal("loser must reject writes")
+	}
+}
+
+func TestSlowRestoreKeepsLeaseS3(t *testing.T) {
+	// A writer entry whose restore outlives LeaseTTL over real S3 keeps its lease
+	// (INVARIANTS.md #2). The keeper renews from the acquire on, so a peer that opens as a
+	// writer after the first expiry time gets LeaseExistsError, and the entry ends with
+	// one leader that holds every row of the replica.
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	env := startMinIO(ctx, t, "slowrestore")
+	bucketURL := "s3://slowrestore/db"
+	root := t.TempDir()
+	ttl := 3 * time.Second
+	schema := `CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT)`
+
+	// A first instance writes rows and closes, so the replica holds data.
+	w1, err := s3lite.Open(ctx, s3lite.Config{
+		LocalPath:  filepath.Join(root, "w1.sqlite3"),
+		BackupTo:   bucketURL,
+		S3:         env.cfg,
+		Role:       s3lite.RoleWriter,
+		Owner:      "w1",
+		LeaseTTL:   ttl,
+		Migrations: []string{schema},
+	})
+	if err != nil {
+		t.Fatalf("open w1: %v", err)
+	}
+	for _, name := range []string{"first", "second"} {
+		if _, err := w1.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, name); err != nil {
+			t.Fatalf("insert %s: %v", name, err)
+		}
+	}
+	if err := w1.Close(); err != nil {
+		t.Fatalf("close w1: %v", err)
+	}
+
+	// The second local path holds a database file with no proof, so its Open acquires
+	// the lease first and restores after.
+	w2Path := filepath.Join(root, "w2.sqlite3")
+	local, err := sql.Open("sqlite", w2Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`PRAGMA journal_mode=WAL`, schema, `INSERT INTO items (name) VALUES ('unproven')`} {
+		if _, err := local.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := local.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The restore waits at its first progress call. The acquire came before that call,
+	// so one and a half LeaseTTL after it the first lease has expired. Then a peer opens
+	// as a writer. The restore waits three LeaseTTL at least, and until the Open of the
+	// peer returns, so the attempt of the peer always falls inside the restore.
+	var peerErr error
+	peerDone := make(chan struct{})
+	var once sync.Once
+	onProgress := func(applied, total int64) {
+		once.Do(func() {
+			go func() {
+				defer close(peerDone)
+				time.Sleep(ttl + ttl/2)
+				peer, err := s3lite.Open(ctx, s3lite.Config{
+					LocalPath: filepath.Join(root, "peer.sqlite3"),
+					BackupTo:  bucketURL,
+					S3:        env.cfg,
+					Role:      s3lite.RoleWriter,
+					Owner:     "peer",
+					LeaseTTL:  ttl,
+				})
+				if err == nil {
+					_ = peer.Close()
+					err = errors.New("the peer opened as the writer")
+				}
+				peerErr = err
+			}()
+			time.Sleep(3 * ttl)
+			select {
+			case <-peerDone:
+			case <-ctx.Done():
+			}
+		})
+	}
+	w2, err := s3lite.Open(ctx, s3lite.Config{
+		LocalPath:         w2Path,
+		BackupTo:          bucketURL,
+		S3:                env.cfg,
+		Role:              s3lite.RoleWriter,
+		Owner:             "w2",
+		LeaseTTL:          ttl,
+		Migrations:        []string{schema},
+		OnRestoreProgress: onProgress,
+	})
+	if err != nil {
+		t.Fatalf("open w2 with a slow restore: %v", err)
+	}
+	defer w2.Close()
+
+	select {
+	case <-peerDone:
+	default:
+		t.Fatal("the restore ended before the Open of the peer returned")
+	}
+	var held *litestream.LeaseExistsError
+	if !errors.As(peerErr, &held) {
+		t.Fatalf("the peer Open after the first expiry time = %v, want LeaseExistsError", peerErr)
+	}
+	if !w2.IsLeader() {
+		t.Fatal("w2 does not lead after its slow restore")
+	}
+	rows, err := w2.QueryContext(ctx, `SELECT name FROM items ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, n)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(names, ","); got != "first,second" {
+		t.Fatalf("w2 holds %q, want first,second", got)
+	}
+	// One full LeaseTTL later w2 still leads: the lease loop renews the lease of the
+	// handoff.
+	time.Sleep(ttl)
+	if !w2.IsLeader() {
+		t.Fatal("w2 demoted after its writer entry")
+	}
+	if _, err := w2.ExecContext(ctx, `INSERT INTO items (name) VALUES ('third')`); err != nil {
+		t.Fatalf("w2 cannot write: %v", err)
 	}
 }
 
