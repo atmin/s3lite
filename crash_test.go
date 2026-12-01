@@ -39,8 +39,7 @@ const (
 	crashEnvReplica = "S3LITE_CRASH_REPLICA"
 	crashEnvRows    = "S3LITE_CRASH_ROWS"
 
-	// Reacquire-scenario plumbing (see runCrashReacquireScenario): the clean child's
-	// id offset, an explicit pre-Close Sync assertion, and the leased-writer settings
+	// Reacquire-scenario plumbing (see runCrashReacquireScenario): a child's id offset, an explicit pre-Close Sync assertion, and the leased-writer settings
 	// (role, TTL, owner, S3 endpoint) a MinIO child needs to coordinate for real.
 	crashEnvBase       = "S3LITE_CRASH_BASE"
 	crashEnvSync       = "S3LITE_CRASH_SYNC"
@@ -154,9 +153,24 @@ func TestCrashChild(t *testing.T) {
 
 	// crash mode: insert forever, never Close. The small pace keeps the ack log
 	// bounded and gives litestream's ~1s monitor time to ship a prefix before the
-	// parent kills us.
-	for i := 1; ; i++ {
-		insert(i)
+	// parent kills us. An id offset lets a second crash child write other rows. With
+	// the sync flag the first row is synced before its ack, so any ack the parent reads
+	// proves that the replica holds a row of this child.
+	base, _ := strconv.Atoi(os.Getenv(crashEnvBase)) // 0 unless the scenario sets an offset
+	for i := base + 1; ; i++ {
+		if i == base+1 && os.Getenv(crashEnvSync) == "1" {
+			if _, err := db.ExecContext(ctx, `INSERT INTO items (id) VALUES (?)`, i); err != nil {
+				fmt.Fprintln(os.Stderr, "child insert:", err)
+				os.Exit(2)
+			}
+			if err := db.Sync(ctx); err != nil {
+				fmt.Fprintln(os.Stderr, "child sync:", err)
+				os.Exit(2)
+			}
+			fmt.Printf("%s%d\n", ackPrefix, i)
+		} else {
+			insert(i)
+		}
 		time.Sleep(2 * time.Millisecond)
 	}
 }
