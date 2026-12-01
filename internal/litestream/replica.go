@@ -702,6 +702,9 @@ func (r *Replica) Restore(ctx context.Context, opt RestoreOptions) (err error) {
 		return fmt.Errorf("cannot calc restore plan: %w", err)
 	}
 
+	// Report the total of the plan as soon as the plan is known.
+	progress := newRestoreProgress(opt.OnProgress, infos)
+
 	// Create parent directory if it doesn't exist.
 	var dirInfo os.FileInfo
 	if db := r.DB(); db != nil {
@@ -724,7 +727,7 @@ func (r *Replica) Restore(ctx context.Context, opt RestoreOptions) (err error) {
 
 	targetTXID := infos[len(infos)-1].MaxTXID
 	for attempt := 0; ; attempt++ {
-		err := r.restorePlan(ctx, f, infos)
+		err := r.restorePlan(ctx, f, infos, progress)
 		if err == nil {
 			break
 		}
@@ -742,6 +745,9 @@ func (r *Replica) Restore(ctx context.Context, opt RestoreOptions) (err error) {
 		if err != nil {
 			return fmt.Errorf("cannot recalculate restore plan for txid %s: %w", targetTXID, err)
 		}
+		// Each plan reports its own progress, so a retry starts the count again
+		// from zero, with the total of the new plan.
+		progress = newRestoreProgress(opt.OnProgress, infos)
 		if err := f.Truncate(0); err != nil {
 			return err
 		}
@@ -850,7 +856,7 @@ func newRestoreCompactor(w io.Writer, rdrs []io.Reader) (*ltx.Compactor, error) 
 	return c, nil
 }
 
-func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.FileInfo) error {
+func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.FileInfo, progress *restoreProgress) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r.Logger().Debug("restore plan", "n", len(infos), "txid", infos[len(infos)-1].MaxTXID, "timestamp", infos[len(infos)-1].CreatedAt)
@@ -877,7 +883,7 @@ func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.File
 		return err
 	}
 	for _, rd := range readers {
-		rdrs = append(rdrs, rd)
+		rdrs = append(rdrs, progress.wrap(rd))
 	}
 
 	if len(rdrs) == 0 {
@@ -904,6 +910,55 @@ func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.File
 		return fmt.Errorf("decode database: %w", err)
 	}
 	return nil
+}
+
+// restoreProgress reports the bytes a restore has fetched to a
+// RestoreOptions.OnProgress callback. A nil *restoreProgress is the disabled
+// case: wrap() then returns the reader untouched, so a restore without a
+// callback allocates nothing and reads through no extra layer.
+type restoreProgress struct {
+	fn      func(applied, total int64)
+	total   int64
+	applied atomic.Int64
+}
+
+// newRestoreProgress returns the accounting for a plan, or nil when the caller
+// asked for none. It reports the plan's total up front so a consumer can size a
+// progress bar before the first byte arrives.
+func newRestoreProgress(fn func(applied, total int64), infos []*ltx.FileInfo) *restoreProgress {
+	if fn == nil {
+		return nil
+	}
+	p := &restoreProgress{fn: fn}
+	for _, info := range infos {
+		p.total += info.Size
+	}
+	p.fn(0, p.total)
+	return p
+}
+
+// wrap instruments rd to report every byte it yields. It counts bytes handed to
+// the caller rather than bytes off the wire, so a resumed range read (which
+// re-opens at the current offset) is not counted twice.
+func (p *restoreProgress) wrap(rd io.ReadCloser) io.ReadCloser {
+	if p == nil {
+		return rd
+	}
+	return &restoreProgressReader{ReadCloser: rd, progress: p}
+}
+
+type restoreProgressReader struct {
+	io.ReadCloser
+	progress *restoreProgress
+}
+
+func (r *restoreProgressReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		pr := r.progress
+		pr.fn(pr.applied.Add(int64(n)), pr.total)
+	}
+	return n, err
 }
 
 // follow enters a continuous restore loop, polling for new LTX files and

@@ -3479,6 +3479,24 @@ type RestoreOptions struct {
 	// IntegrityCheck specifies the level of integrity checking after restore.
 	// Zero value (IntegrityCheckNone) skips the check for backward compatibility.
 	IntegrityCheck IntegrityCheckMode
+
+	// OnProgress, if non-nil, reports download progress of the restore plan.
+	// It is called once with (0, total) as soon as the plan is known, then
+	// after every read with the running number of bytes applied. Both counts
+	// are LTX bytes to fetch, not the size of the restored database.
+	//
+	// A restore whose plan loses a file to a concurrent compaction starts again
+	// with a new plan. The callback is then called with (0, total) of the new
+	// plan, and the count starts again from zero.
+	//
+	// The callback is invoked from whichever goroutine performed the read and
+	// runs inline with it, so it must be cheap and must tolerate concurrent
+	// calls: applied is atomic, but two calls may report their samples out of
+	// order. Nil (the default) disables the accounting entirely.
+	//
+	// Only the LTX restore path reports progress; the v0.3.x format restore
+	// (RestoreV3) and follow mode's incremental apply do not.
+	OnProgress func(applied, total int64)
 }
 
 // NewRestoreOptions returns a new instance of RestoreOptions with defaults.
