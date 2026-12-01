@@ -128,13 +128,7 @@ func (db *DB) becomeLeaderLocked(ctx context.Context, lease *litestream.Lease, r
 	if err := db.startReplicationLocked(ctx); err != nil {
 		return err
 	}
-	// Record the generation this tenure's local writes happen under, so a later
-	// self-succession promote (crash + restart on this machine) can prove no other
-	// writer took over — see promoteNeedsRestore. Best-effort: without it, a future
-	// promote simply falls back to a conservative restore.
-	if err := writeLeaseGen(db.leaseGenPath(), lease.Generation); err != nil {
-		db.logger.Warn("s3lite: recording lease generation failed; a later self-succession will restore instead of resuming", "error", err)
-	}
+	db.recordTenure(lease, restored)
 	// Becoming leader invalidates any clean-shutdown marker: from now until our next
 	// clean Close the local file is being written, so a stale marker must never later be
 	// mistaken for "cleanly closed and unchanged." A failed removal is still safe — a
@@ -155,6 +149,36 @@ func (db *DB) becomeLeaderLocked(ctx context.Context, lease *litestream.Lease, r
 	db.promoteOutcome = PromoteOutcome{Restored: restored, Generation: lease.Generation}
 	db.promoteOutcomeValid = true
 	return nil
+}
+
+// recordTenure records the lock owner of lease in the tenure sidecar, so a later writer
+// entry of this file (a crash and a restart on this machine) can prove by the tenure
+// proof that no other instance acquired the lease since. See tenureProofOK.
+// Best-effort: without the record, a later entry falls back to a conservative restore.
+//
+// The local file must be durable before its tenure is recorded. Otherwise a power loss
+// could keep the new sidecar and bring back an old file, which the next acquire would
+// then resume. So every entry syncs the directory first, also an entry that resumed: an
+// earlier entry may have restored the file with a failed sync, and a clean marker may
+// then have let this entry resume. When the sync fails, the sidecar is removed and no
+// tenure is recorded. Where a directory sync is not supported, an entry that resumed
+// records its tenure, and an entry that restored records none.
+func (db *DB) recordTenure(lease *litestream.Lease, restored bool) {
+	if err := syncDirFunc(filepath.Dir(db.cfg.LocalPath)); err != nil {
+		unsupported := errors.Is(err, errDirSyncUnsupported)
+		if !unsupported || restored {
+			if !unsupported {
+				db.logger.Warn("s3lite: syncing the directory before recording the tenure failed; this tenure records no lock owner, and a later self-succession will restore", "error", err)
+			}
+			if err := removeSidecar(db.leaseGenPath()); err != nil {
+				db.logger.Warn("s3lite: removing the tenure sidecar failed", "error", err)
+			}
+			return
+		}
+	}
+	if err := writeTenure(db.leaseGenPath(), lease.Owner); err != nil {
+		db.logger.Warn("s3lite: recording the tenure failed; a later self-succession will restore instead of resuming", "error", err)
+	}
 }
 
 // stopReplicationLocked closes the litestream store and clears the replication
@@ -529,15 +553,15 @@ func (db *DB) onDemandPassive() bool {
 }
 
 // initEagerRecovery seeds the eager-recovery flag for a follower at Open, before the loop
-// starts. A follower whose local file was a leased leader here (a lease generation is
-// recorded) but carries no clean-shutdown marker is a crashed ex-leader that may hold an
+// starts. A follower whose local file was a leased leader here (its tenure sidecar holds
+// any content) but carries no clean-shutdown marker is a crashed ex-leader that may hold an
 // unshipped tail — it must keep background-promoting under OnDemandPromotion until a writer
 // entry settles that tail. A clean marker (a prior clean Close or yield) proves the tail is
 // fully shipped, so passivity is safe; a file that was never a leader here has nothing to
 // ship. Best-effort reads: an unreadable sidecar errs toward eager (a needless
 // background-promote), the same conservative direction as the fork guards.
 func (db *DB) initEagerRecovery() {
-	if readLeaseGen(db.leaseGenPath()) == 0 {
+	if _, led := readTenure(db.leaseGenPath()); !led {
 		return // never a leader here → no unshipped-tail obligation
 	}
 	if _, ok := readCleanShutdown(db.cleanShutdownPath()); ok {
@@ -613,7 +637,7 @@ func (db *DB) isClosing() bool {
 //   - The position sidecar, for a file that Open restored or that a refresh published.
 //   - For a reopened file, the clean marker: a former leader synced to it and wrote
 //     nothing after it.
-//   - For a reopened file with a lease generation and no marker, the latest replica
+//   - For a reopened file with a tenure sidecar and no marker, the latest replica
 //     position. This is a crashed former leader whose file may hold an unshipped tail,
 //     and a refresh over an unchanged replica must keep that tail for the next writer
 //     entry. A failed probe leaves 0.
@@ -633,7 +657,7 @@ func (db *DB) seedRefreshPos(ctx context.Context, localExisted bool) {
 		db.lastRefreshPos = pos
 		return
 	}
-	if readLeaseGen(db.leaseGenPath()) == 0 {
+	if _, led := readTenure(db.leaseGenPath()); !led {
 		return
 	}
 	pos, err := db.latestReplicaTXID(ctx)
@@ -726,9 +750,9 @@ func (db *DB) promote(ctx context.Context, lease *litestream.Lease) error {
 	}
 	db.mu.Unlock()
 
-	// Decide whether to restore or promote in place. Provable self-succession (this
-	// machine's crashed writer coming back with no other instance having acquired the
-	// lease since) or a clean-marker resume (a cleanly yielded/closed instance whose
+	// Decide whether to restore or promote in place. Provable self-succession (the
+	// acquire replaced the lock of the tenure under which this local file was last led,
+	// so no other instance acquired the lease since) or a clean-marker resume (a cleanly yielded/closed instance whose
 	// replica has not advanced) keeps its local committed tail; anything else restores.
 	// See promoteNeedsRestore.
 	needRestore := db.promoteNeedsRestore(ctx, lease)
@@ -876,7 +900,7 @@ func (db *DB) publishFollowFile(ctx context.Context, followPath string, reached 
 		db.logger.Warn("s3lite: publish: emptying the replica position failed", "error", err)
 	}
 
-	// End the former tenure. The lease generation, the clean marker and the litestream
+	// End the former tenure. The tenure sidecar, the clean marker and the litestream
 	// state describe the file that the publish replaces, so they go before it does. From
 	// here on the file is a kept copy, and openDirectNeedsRestore proves it by its
 	// position sidecar. A failure stops the publish while the live files are untouched.
@@ -953,21 +977,26 @@ func (db *DB) releaseQuietly(ctx context.Context, lease *litestream.Lease) {
 	}
 }
 
-// leaseGenPath is the sidecar recording the lease generation the local file's
-// committed tail was written under. A self-succeeding writer (crash + restart on the
-// same machine) uses it to prove no other instance acquired the lease since — see
-// promoteNeedsRestore and INVARIANTS.md.
+// leaseGenPath is the tenure sidecar. It holds the line "tenure <lock owner>", for the
+// lock owner under which the local file was last led. Any content marks a former leader
+// of this file. A sidecar of an older build holds a lease generation, a number without
+// the word "tenure": it still marks a former leader, but never proves a tenure. The file
+// keeps its old name, so a file that an older build led keeps its former-leader state.
+// See tenureProofOK and INVARIANTS.md #9.
 func (db *DB) leaseGenPath() string { return db.cfg.LocalPath + ".leasegen" }
 
-// writeLeaseGen durably records the held lease generation beside the local file. A
-// torn or partial write is harmless: readLeaseGen treats an unparseable value as "no
-// record", which forces a conservative restore rather than a wrong promote-in-place.
-func writeLeaseGen(path string, gen int64) error {
+// tenurePrefix starts the content of a tenure sidecar that this build writes.
+const tenurePrefix = "tenure "
+
+// writeTenure durably records the lock owner of the held lease beside the local file. A
+// torn or partial write is harmless: readTenure then returns a lock owner that no lock
+// holds, or none, so the tenure proof fails and the entry restores.
+func writeTenure(path, owner string) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(f, "%d\n", gen); err != nil {
+	if _, err := fmt.Fprintf(f, "%s%s\n", tenurePrefix, owner); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -978,51 +1007,83 @@ func writeLeaseGen(path string, gen int64) error {
 	return f.Close()
 }
 
-// readLeaseGen returns the recorded lease generation, or 0 if the sidecar is absent
-// or unparseable. Either way, 0 means "no proof of self-succession" → restore.
-func readLeaseGen(path string) int64 {
+// readTenure returns the lock owner that the tenure sidecar at path records, and whether
+// the sidecar marks a former leader. An absent, unreadable or empty sidecar marks none. A
+// legacy sidecar, or any other content without the prefix, marks a former leader and
+// returns no lock owner.
+func readTenure(path string) (owner string, led bool) {
 	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0
+	if err != nil || strings.TrimSpace(string(data)) == "" {
+		return "", false
 	}
-	gen, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-	if err != nil || gen < 0 {
-		return 0
+	owner, ok := strings.CutPrefix(strings.TrimSuffix(string(data), "\n"), tenurePrefix)
+	if !ok {
+		return "", true
 	}
-	return gen
+	return owner, true
+}
+
+// tenureProofOK reports whether the lease just acquired replaced the lock of the tenure
+// under which the local file was last led. It holds when the leaser reports a replaced
+// owner, and that owner equals the lock owner in the tenure sidecar.
+//
+// The proof is sound because only the holder writes the lock, and a renewal writes the
+// lock owner of its acquire again. So the lock owner changes at every acquire, and only
+// there. A tenure id is random, so no other acquire writes the same lock owner. When the
+// replaced owner equals the sidecar, the last acquire before this one is the one under
+// which this file was last led, and no other instance can have written since.
+//
+// Every case that the proof cannot decide fails it: a leaser without the report, an
+// acquire that created the lock, a different owner, and a sidecar without a lock owner,
+// such as the legacy one. The callers then try the clean marker proof, and restore.
+func (db *DB) tenureProofOK(lease *litestream.Lease) bool {
+	recorded, _ := readTenure(db.leaseGenPath())
+	if recorded == "" {
+		return false
+	}
+	reporter, ok := db.leaser.(replacedOwnerReporter)
+	if !ok {
+		db.logger.Info("s3lite: the leaser reports no replaced owner; the tenure proof fails")
+		return false
+	}
+	replaced, existed := reporter.replacedOwner()
+	if !existed || replaced != recorded {
+		db.logger.Info("s3lite: tenure proof failed; another acquire came between our tenure and this one",
+			"recorded_owner", recorded, "replaced_owner", replaced, "replaced_existed", existed, "lock_owner", lease.Owner)
+		return false
+	}
+	return true
 }
 
 // promoteNeedsRestore decides whether a promotion must restore the replica over the
-// local file (today's default) or may promote in place and keep the local committed
-// tail. Two proofs let it resume, both erring toward restore when unproven:
+// local file (the default) or may promote in place and keep the local committed tail.
+// Two proofs let it resume, and both err toward a restore when unproven:
 //
-//   - Self-succession: the lease we just acquired is exactly one generation past the one
-//     our local tail was written under, so no other instance acquired the lease (and could
-//     have forked the replica) in between. This is the crash-restart path, and it needs no
-//     replica probe. A generation gap means a successor took over — restore.
-//   - Clean-marker resume: the generation check cannot fire after a clean release (it
-//     resets to 1, #8), so a cleanly *yielded* instance re-promoting would always fail it
-//     and needlessly restore the state it just finished syncing. When a `.cleanshutdown`
-//     marker is present and the replica has not advanced past it, no writer wrote since our
-//     clean close/yield, so the local file still equals the replica — resume in place. This
-//     is the same proof openDirectNeedsRestore uses (cleanMarkerResumeOK), one replica probe
-//     taken only when the generation proof fails and a marker exists.
+//   - The tenure proof: the acquire replaced the lock of the tenure under which the local
+//     file was last led, so no other instance acquired the lease (and could have forked
+//     the replica) in between. This is the crash-restart path, and it needs no replica
+//     probe. See tenureProofOK.
+//   - Clean-marker resume: a cleanly yielded or closed instance re-promoting fails the
+//     tenure proof whenever its release deleted the lock. When a `.cleanshutdown` marker
+//     is present and the replica has not advanced past it, no writer wrote since our
+//     clean close or yield, so the local file still equals the replica — resume in place.
+//     This is the same proof openDirectNeedsRestore uses (cleanMarkerResumeOK), one
+//     replica probe taken only when the tenure proof fails and a marker exists.
 //
-// A missing/unreadable generation sidecar with no marker (a fresh follower's first
-// promotion, or a non-leased-origin file) means no proof — restore. See INVARIANTS.md #9.
+// A missing tenure sidecar with no marker (a fresh follower's first promotion, or a
+// non-leased-origin file) means no proof — restore. See INVARIANTS.md #9.
 func (db *DB) promoteNeedsRestore(ctx context.Context, lease *litestream.Lease) bool {
-	persisted := readLeaseGen(db.leaseGenPath())
-	if persisted > 0 && lease.Generation == persisted+1 {
+	if db.tenureProofOK(lease) {
 		db.logger.Info("s3lite: promoting in place (self-succession); keeping local committed tail",
-			"generation", lease.Generation, "local_generation", persisted)
+			"generation", lease.Generation, "lock_owner", lease.Owner)
 		return false
 	}
 	if db.cleanMarkerResumeOK(ctx) {
 		return false
 	}
-	if persisted > 0 {
-		db.logger.Warn("s3lite: promote will restore; lease generation advanced past our tenure (takeover)",
-			"generation", lease.Generation, "local_generation", persisted)
+	if _, led := readTenure(db.leaseGenPath()); led {
+		db.logger.Warn("s3lite: promote will restore; no proof that the local file matches the replica lineage",
+			"generation", lease.Generation, "lock_owner", lease.Owner)
 	}
 	return true
 }
@@ -1056,47 +1117,42 @@ func (db *DB) cleanMarkerResumeOK(ctx context.Context) bool {
 
 // openDirectNeedsRestore decides whether a leased writer that acquired the lease
 // directly at Open (its prior lease had already expired by reopen) must restore the
-// replica over its existing local file, or may resume that file in place. It closes the
-// sibling gap to promoteNeedsRestore (INVARIANTS.md #9) for the Open path — where the
-// lease generation alone is ambiguous, because a clean release resets it to 1 (#8) and
-// so cannot tell a clean self-restart from a successor's clean handoff.
+// replica over its existing local file, or may resume that file in place. It is the
+// sibling of promoteNeedsRestore (INVARIANTS.md #9) for the Open path.
 //
 // Two independent signals prove a resume is safe; both err toward restore when unproven,
 // since erring toward restore risks only a wasteful re-download while erring toward
 // resume risks shipping a forked lineage (corruption):
 //
-//   - Self-succession (crashed, no takeover): the lock survived from our tenure and we
-//     re-acquired it, bumping exactly one generation past the one our local tail was
-//     written under. Identical to promoteNeedsRestore. Generation-only, so it recovers
-//     an unshipped WAL tail without any replica read and is immune to the local file's
-//     "L0 lags the WAL" skew — a successor cannot share our generation, so a match
-//     proves no one wrote since.
+//   - Self-succession (crashed, no other acquire since): the tenure proof, identical to
+//     promoteNeedsRestore. It reads only the report of the acquire, so it recovers an
+//     unshipped WAL tail without any replica read and is immune to the local file's
+//     "L0 lags the WAL" skew. See tenureProofOK.
 //   - Clean restart (cleanly closed, no successor since): a clean Close leaves a marker
 //     recording the replica position it finished syncing to. If the marker is present
 //     and the replica has not advanced past it, no other writer wrote since our clean
 //     close, so the local file still equals the replica — resume for free. This is the
 //     common, hot path; without it every clean restart would re-download the database.
 //
-// Once a returning writer is established (a lease generation was recorded here),
-// anything else — a generation gap (a successor took over), a missing/garbage marker,
-// an advanced replica, or an unreadable replica — restores, discarding a possibly-forked
-// local history in favour of the replica lineage.
+// Once a returning writer is established (its tenure sidecar marks a former leader),
+// anything else — a failed tenure proof (another instance acquired the lease), a
+// missing or garbage marker, an advanced replica, or an unreadable replica — restores,
+// discarding a possibly-forked local history in favour of the replica lineage.
 //
-// A local file with no recorded lease generation must prove that it is current before
-// it leads. Such a file is a kept copy of a follower, a file that Open just restored, or
-// a file from outside. A proof needs the replica position:
+// A local file with no tenure sidecar must prove that it is current before it leads.
+// Such a file is a kept copy of a follower, a file that Open just restored, or a file
+// from outside. A proof needs the replica position:
 //   - A position sidecar equal to the latest replica position resumes in place.
 //   - No readable sidecar and an empty replica also resumes: this is a first writer.
-//   - Every other case restores, and so does a failed probe. So a file without a lease
-//     generation cannot take the lease while the replica is unreachable.
+//   - Every other case restores, and so does a failed probe. So a file without a tenure
+//     sidecar cannot take the lease while the replica is unreachable.
 func (db *DB) openDirectNeedsRestore(ctx context.Context, lease *litestream.Lease) bool {
-	persisted := readLeaseGen(db.leaseGenPath())
-	if persisted == 0 {
+	if _, led := readTenure(db.leaseGenPath()); !led {
 		pos, posOK := readCleanShutdown(db.replicaPosPath())
 		latest, err := db.latestReplicaTXID(ctx)
 		switch {
 		case err != nil:
-			db.logger.Warn("s3lite: open will restore; replica probe failed for a file with no lease generation", "error", err)
+			db.logger.Warn("s3lite: open will restore; replica probe failed for a file with no tenure sidecar", "error", err)
 			return true
 		case posOK && pos == latest:
 			db.logger.Info("s3lite: open resuming in place; the local file holds the latest replica position",
@@ -1111,19 +1167,19 @@ func (db *DB) openDirectNeedsRestore(ctx context.Context, lease *litestream.Leas
 			return true
 		}
 	}
-	if lease.Generation == persisted+1 {
+	if db.tenureProofOK(lease) {
 		db.logger.Info("s3lite: open resuming in place (self-succession); keeping local committed tail",
-			"generation", lease.Generation, "local_generation", persisted)
+			"generation", lease.Generation, "lock_owner", lease.Owner)
 		return false
 	}
-	// Generation proof failed. Fall back to the shared clean-marker proof (a clean restart
+	// The tenure proof failed. Fall back to the shared clean-marker proof (a clean restart
 	// or a restarted post-yield instance); cleanMarkerResumeOK logs the probe outcome.
 	if db.cleanMarkerResumeOK(ctx) {
 		return false
 	}
 	if _, ok := readCleanShutdown(db.cleanShutdownPath()); !ok {
 		db.logger.Warn("s3lite: open will restore; no proof the local file matches the replica lineage",
-			"generation", lease.Generation, "local_generation", persisted)
+			"generation", lease.Generation, "lock_owner", lease.Owner)
 	}
 	return true
 }
@@ -1167,8 +1223,8 @@ func (db *DB) cleanShutdownPath() string { return db.cfg.LocalPath + ".cleanshut
 // publish, and every writable open removes it. See INVARIANTS.md #6 and #9.
 func (db *DB) replicaPosPath() string { return db.cfg.LocalPath + ".replicapos" }
 
-// removeSidecar removes a proof sidecar at path: the position sidecar, the lease
-// generation or the clean marker. It first empties the sidecar and syncs it, so a power
+// removeSidecar removes a proof sidecar at path: the position sidecar, the tenure
+// sidecar or the clean marker. It first empties the sidecar and syncs it, so a power
 // loss cannot bring back a proof that no longer holds. Each of the three reads an empty
 // file as no proof. A missing sidecar is no error.
 func removeSidecar(path string) error {
@@ -1194,6 +1250,11 @@ func removeSidecar(path string) error {
 
 // errDirSyncUnsupported reports a platform that cannot sync a directory.
 var errDirSyncUnsupported = errors.New("s3lite: this platform cannot sync a directory")
+
+// syncDirFunc syncs the directory of the local file before a writer entry records its
+// tenure. It is a package var so tests can fail that sync; in production it is always
+// syncDir.
+var syncDirFunc = syncDir
 
 // writeCleanShutdown durably records the replica TXID a clean Close synced to. A torn or
 // partial write is harmless: readCleanShutdown treats an unparseable value as absent,

@@ -3370,46 +3370,56 @@ func assertReplicaLineage(t *testing.T, ctx context.Context, replicaURL string) 
 }
 
 func TestPromoteNeedsRestoreDecision(t *testing.T) {
-	// The promote guard's core rule in isolation: restore unless the acquired lease is
-	// exactly one generation past the one recorded for the local tail.
+	// The tenure proof in isolation: promote in place only when the acquire replaced a
+	// lock, and its owner equals the lock owner in the tenure sidecar. No clean marker
+	// exists, so no case probes the replica.
+	reporter := &fakeLeaser{}
 	db := &DB{
 		cfg:    Config{LocalPath: filepath.Join(t.TempDir(), "db.sqlite3")},
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		leaser: reporter,
 	}
-	genPath := db.leaseGenPath()
+	tenurePath := db.leaseGenPath()
 
 	cases := []struct {
 		name        string
-		persisted   int64 // -1 = no sidecar
-		acquired    int64
+		sidecar     string // "" = no sidecar
+		replaced    string
+		existed     bool
 		wantRestore bool
 	}{
-		{"no sidecar (fresh follower) → restore", -1, 5, true},
-		{"self-succession (+1) → promote in place", 5, 6, false},
-		{"takeover (+2) → restore", 5, 7, true},
-		{"equal generation → restore", 5, 5, true},
-		{"stale lower generation → restore", 5, 4, true},
+		{"no sidecar (fresh follower) → restore", "", "node#a", true, true},
+		{"same lock owner (self-succession) → promote in place", "tenure node#a\n", "node#a", true, false},
+		{"another lock owner (takeover) → restore", "tenure node#a\n", "peer#b", true, true},
+		{"a later acquire of the same base → restore", "tenure node#a\n", "node#c", true, true},
+		{"the acquire created the lock → restore", "tenure node#a\n", "", false, true},
+		{"legacy sidecar equal to the replaced owner → restore", "1\n", "1", true, true},
+		{"garbage sidecar → restore", "not-a-number", "not-a-number", true, true},
+		{"empty lock owner → restore", "tenure \n", "", true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_ = os.Remove(genPath)
-			if tc.persisted >= 0 {
-				if err := writeLeaseGen(genPath, tc.persisted); err != nil {
+			_ = os.Remove(tenurePath)
+			if tc.sidecar != "" {
+				if err := os.WriteFile(tenurePath, []byte(tc.sidecar), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if got := db.promoteNeedsRestore(context.Background(), &litestream.Lease{Generation: tc.acquired}); got != tc.wantRestore {
+			reporter.replaced, reporter.existed = tc.replaced, tc.existed
+			if got := db.promoteNeedsRestore(context.Background(), &litestream.Lease{Generation: 2, Owner: "node#new"}); got != tc.wantRestore {
 				t.Fatalf("promoteNeedsRestore = %v, want %v", got, tc.wantRestore)
 			}
 		})
 	}
 
-	// A torn/garbage sidecar reads as "no record" → conservative restore.
-	if err := os.WriteFile(genPath, []byte("not-a-number"), 0o600); err != nil {
+	// A leaser that does not report the replaced owner never proves a tenure.
+	if err := writeTenure(tenurePath, "node#a"); err != nil {
 		t.Fatal(err)
 	}
-	if !db.promoteNeedsRestore(context.Background(), &litestream.Lease{Generation: 6}) {
-		t.Fatal("garbage sidecar must force a restore")
+	reporter.replaced, reporter.existed = "node#a", true
+	db.leaser = plainLeaser{reporter}
+	if !db.promoteNeedsRestore(context.Background(), &litestream.Lease{Generation: 2, Owner: "node#new"}) {
+		t.Fatal("a leaser without the report must force a restore")
 	}
 }
 
@@ -5878,6 +5888,10 @@ func TestFailedCopyKeepsFormerTenureState(t *testing.T) {
 		t.Fatal("the reopen must be a follower while the peer holds the lease")
 	}
 	assertFormerTenureState(t, localPath, true, false, true)
+	before, led := readTenure(localPath + ".leasegen")
+	if before == "" || !led {
+		t.Fatalf("test setup: the tenure sidecar reads (%q, %v), want a lock owner", before, led)
+	}
 
 	fail := installCopyFailSwitch(t)
 	fail.Store(true)
@@ -5886,8 +5900,8 @@ func TestFailedCopyKeepsFormerTenureState(t *testing.T) {
 		t.Fatalf("Refresh error = %v, want a failed copy", err)
 	}
 	assertFormerTenureState(t, localPath, true, false, true)
-	if g := readLeaseGen(localPath + ".leasegen"); g != 1 {
-		t.Fatalf("the lease generation reads %d after a failed copy, want 1", g)
+	if after, led := readTenure(localPath + ".leasegen"); after != before || !led {
+		t.Fatalf("the tenure sidecar reads (%q, %v) after a failed copy, want (%q, true)", after, led, before)
 	}
 }
 
@@ -6067,4 +6081,570 @@ func TestFakeLeaserReportsReplacedOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertReplaced(t, b, "thief", true)
+}
+
+// --- The tenure proof of a returning writer (#9) -----------------------------------------
+
+// enterAsWriter brings the instance "node" over localPath into the writer role, and
+// returns it with the count of restores of that entry. Entry "open" takes the lease at
+// Open. Entry "promote" opens a follower while the lock is held, then promotes it. A
+// free lock is first taken by "holder", who writes nothing.
+func enterAsWriter(t *testing.T, entry string, lock *fakeLock, localPath, replicaDir string) (*DB, int64) {
+	t.Helper()
+	ctx := context.Background()
+	switch entry {
+	case "open":
+		lock.expire()
+		restoreN := installRestoreCounter(t)
+		db := openNodeWriter(t, localPath, replicaDir, Config{})
+		return db, restoreN.Load()
+	case "promote":
+		lock.mu.Lock()
+		free := lock.lease == nil
+		lock.mu.Unlock()
+		if free {
+			lock.steal("holder", time.Minute)
+		} else {
+			lock.hold(time.Minute)
+		}
+		f, err := Open(ctx, Config{
+			LocalPath: localPath, BackupTo: replicaDir, Role: RoleAuto,
+			Owner: "node", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.IsLeader() {
+			t.Fatal("the instance must open as a follower while the lock is held")
+		}
+		lock.expire()
+		restoreN := installRestoreCounter(t)
+		promoted, err := f.tryPromoteOnce(ctx)
+		if err != nil || !promoted {
+			t.Fatalf("promote = (%v, %v), want (true, nil)", promoted, err)
+		}
+		return f, restoreN.Load()
+	default:
+		t.Fatalf("unknown entry %q", entry)
+		return nil, 0
+	}
+}
+
+// runCleanReleaseBetweenTenures is the first sequence of the fault. A crashes at
+// generation 1. B acquires generation 2, writes and closes cleanly, so the lock is
+// deleted. C acquires generation 1, writes, syncs and crashes. A then acquires
+// generation 2, one above its own, and must restore the rows of B and C.
+func runCleanReleaseBetweenTenures(t *testing.T, entry string) {
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+
+	a := openFormerLeader(t, localPath, replicaDir, "a1")
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ExecContext(ctx, `INSERT INTO items (name) VALUES ('a2')`); err != nil { // the unshipped tail
+		t.Fatal(err)
+	}
+	simulateCrash(t, a)
+
+	lock.expire()
+	b := openPeerWriter(t, replicaDir, "b1")
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c := openPeerWriter(t, replicaDir, "c1")
+	if g := c.Generation(); g != 1 {
+		t.Fatalf("test setup: C took generation %d, want 1", g)
+	}
+	simulateCrash(t, c)
+
+	db, restores := enterAsWriter(t, entry, lock, localPath, replicaDir)
+	if g := db.Generation(); g != 2 {
+		t.Fatalf("test setup: A took generation %d, want 2", g)
+	}
+	assertWriterEntry(t, db, restores, 1)
+	if got := strings.Join(itemNames(t, db), ","); got != "a1,b1,c1" {
+		t.Fatalf("after the entry the writer reads %s, want a1,b1,c1", got)
+	}
+	finishNode(t, db, replicaDir, "a1", "b1", "c1")
+}
+
+func TestOpenDirectCleanReleaseBetweenTenuresRestores(t *testing.T) {
+	runCleanReleaseBetweenTenures(t, "open")
+}
+
+func TestPromoteCleanReleaseBetweenTenuresRestores(t *testing.T) {
+	runCleanReleaseBetweenTenures(t, "promote")
+}
+
+// runPeerCrashAfterCleanClose is the second sequence of the fault. A closes cleanly,
+// so the lock is deleted. B acquires generation 1, writes, syncs and crashes. A then
+// acquires generation 2, one above its own, and must restore the rows of B, although
+// it holds a clean marker.
+func runPeerCrashAfterCleanClose(t *testing.T, entry string) {
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+
+	if err := openFormerLeader(t, localPath, replicaDir, "a1").Close(); err != nil {
+		t.Fatal(err)
+	}
+	b := openPeerWriter(t, replicaDir, "b1")
+	if g := b.Generation(); g != 1 {
+		t.Fatalf("test setup: B took generation %d, want 1", g)
+	}
+	simulateCrash(t, b)
+
+	db, restores := enterAsWriter(t, entry, lock, localPath, replicaDir)
+	if g := db.Generation(); g != 2 {
+		t.Fatalf("test setup: A took generation %d, want 2", g)
+	}
+	assertWriterEntry(t, db, restores, 1)
+	if got := strings.Join(itemNames(t, db), ","); got != "a1,b1" {
+		t.Fatalf("after the entry the writer reads %s, want a1,b1", got)
+	}
+	finishNode(t, db, replicaDir, "a1", "b1")
+}
+
+func TestOpenDirectPeerCrashAfterCleanCloseRestores(t *testing.T) {
+	runPeerCrashAfterCleanClose(t, "open")
+}
+
+func TestPromotePeerCrashAfterCleanCloseRestores(t *testing.T) {
+	runPeerCrashAfterCleanClose(t, "promote")
+}
+
+// writeLegacySidecar replaces the tenure sidecar beside localPath with the number that
+// an older build wrote.
+func writeLegacySidecar(t *testing.T, localPath, gen string) {
+	t.Helper()
+	if err := os.WriteFile(localPath+".leasegen", []byte(gen+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// crashFormerLeader leads localPath as "node", ships a1, leaves the unshipped tail a2,
+// and crashes. The lock stays held.
+func crashFormerLeader(t *testing.T, localPath, replicaDir string) {
+	t.Helper()
+	ctx := context.Background()
+	a := openFormerLeader(t, localPath, replicaDir, "a1")
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ExecContext(ctx, `INSERT INTO items (name) VALUES ('a2')`); err != nil {
+		t.Fatal(err)
+	}
+	simulateCrash(t, a)
+}
+
+func TestLegacyTenureSidecarNeverProves(t *testing.T) {
+	// A sidecar of an older build holds a number. It never proves a tenure, even when the
+	// replaced owner equals that number. The clean marker proof still runs, and the file
+	// still marks a former leader.
+	for _, entry := range []string{"open", "promote"} {
+		t.Run(entry+": replica advanced restores", func(t *testing.T) {
+			lock := &fakeLock{}
+			installFakeLeaser(t, lock)
+			replicaDir := "file://" + t.TempDir()
+			localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+			if err := openFormerLeader(t, localPath, replicaDir, "a1").Close(); err != nil {
+				t.Fatal(err)
+			}
+			writeLegacySidecar(t, localPath, "1")
+			writeAsPeer(t, replicaDir, "p1")
+			db, restores := enterAsWriter(t, entry, lock, localPath, replicaDir)
+			assertWriterEntry(t, db, restores, 1)
+			finishNode(t, db, replicaDir, "a1", "p1")
+		})
+		t.Run(entry+": replica unchanged resumes by the clean marker", func(t *testing.T) {
+			lock := &fakeLock{}
+			installFakeLeaser(t, lock)
+			replicaDir := "file://" + t.TempDir()
+			localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+			if err := openFormerLeader(t, localPath, replicaDir, "a1").Close(); err != nil {
+				t.Fatal(err)
+			}
+			writeLegacySidecar(t, localPath, "1")
+			db, restores := enterAsWriter(t, entry, lock, localPath, replicaDir)
+			assertWriterEntry(t, db, restores, 0)
+			finishNode(t, db, replicaDir, "a1")
+		})
+		t.Run(entry+": replaced owner equal to the number restores", func(t *testing.T) {
+			lock := &fakeLock{}
+			installFakeLeaser(t, lock)
+			replicaDir := "file://" + t.TempDir()
+			localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+			crashFormerLeader(t, localPath, replicaDir)
+			writeLegacySidecar(t, localPath, "1")
+			lock.steal("1", time.Minute) // an older build whose Config.Owner is "1"
+			db, restores := enterAsWriter(t, entry, lock, localPath, replicaDir)
+			if owner, existed := db.leaser.(replacedOwnerReporter).replacedOwner(); owner != "1" || !existed {
+				t.Fatalf("test setup: replaced owner (%q, %v), want (\"1\", true)", owner, existed)
+			}
+			assertWriterEntry(t, db, restores, 1)
+			finishNode(t, db, replicaDir, "a1")
+		})
+	}
+	t.Run("a follower is a former leader", func(t *testing.T) {
+		lock := &fakeLock{}
+		installFakeLeaser(t, lock)
+		ctx := context.Background()
+		replicaDir := "file://" + t.TempDir()
+		localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+		crashFormerLeader(t, localPath, replicaDir)
+		writeLegacySidecar(t, localPath, "1")
+		f, err := Open(ctx, Config{
+			LocalPath: localPath, BackupTo: replicaDir, Role: RoleAuto,
+			Owner: "node", LeaseTTL: time.Minute, OnDemandPromotion: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if f.IsLeader() {
+			t.Fatal("the reopen must be a follower while the stale lease is held")
+		}
+		f.mu.Lock()
+		eager := f.eager
+		f.mu.Unlock()
+		if !eager {
+			t.Fatal("a crashed former leader with a legacy sidecar must stay eager")
+		}
+		if advanced, err := f.Refresh(ctx); err != nil || advanced {
+			t.Fatalf("first Refresh = (%v, %v), want (false, nil): the seed must keep the unshipped tail", advanced, err)
+		}
+		if n := countItems(t, f); n != 2 {
+			t.Fatalf("the follower serves %d rows, want 2 with the unshipped tail", n)
+		}
+	})
+}
+
+// plainLeaser hides the report of the leaser that it wraps.
+type plainLeaser struct{ litestream.Leaser }
+
+func TestLeaserWithoutReportRestores(t *testing.T) {
+	// A leaser that does not report the replaced owner never proves a tenure, so even a
+	// crashed writer with no other acquire since restores.
+	for _, entry := range []string{"open", "promote"} {
+		t.Run(entry, func(t *testing.T) {
+			lock := &fakeLock{}
+			installFakeLeaser(t, lock)
+			prev := newLeaserFunc
+			newLeaserFunc = func(ctx context.Context, s3 S3Config, backupTo string, ttl time.Duration, owner string, logger *slog.Logger) (litestream.Leaser, error) {
+				l, err := prev(ctx, s3, backupTo, ttl, owner, logger)
+				if err != nil {
+					return nil, err
+				}
+				return plainLeaser{l}, nil
+			}
+			t.Cleanup(func() { newLeaserFunc = prev })
+			replicaDir := "file://" + t.TempDir()
+			localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+			crashFormerLeader(t, localPath, replicaDir)
+
+			db, restores := enterAsWriter(t, entry, lock, localPath, replicaDir)
+			if _, ok := db.leaser.(replacedOwnerReporter); ok {
+				t.Fatal("test setup: the leaser must not report")
+			}
+			assertWriterEntry(t, db, restores, 1)
+			finishNode(t, db, replicaDir, "a1")
+		})
+	}
+}
+
+// assertTenureRecorded checks that the tenure sidecar of db holds the lock owner of its
+// lease, and returns that owner.
+func assertTenureRecorded(t *testing.T, db *DB) string {
+	t.Helper()
+	db.mu.Lock()
+	owner := db.lease.Owner
+	db.mu.Unlock()
+	data, err := os.ReadFile(db.leaseGenPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "tenure " + owner + "\n"; string(data) != want {
+		t.Fatalf("tenure sidecar holds %q, want %q", data, want)
+	}
+	if got, led := readTenure(db.leaseGenPath()); got != owner || !led {
+		t.Fatalf("readTenure = (%q, %v), want (%q, true)", got, led, owner)
+	}
+	return owner
+}
+
+// syncDirOrSimulate syncs dir, and reports success where the platform cannot sync a
+// directory. A test that checks a recorded tenure after a restore uses it, so the test
+// runs on every platform.
+func syncDirOrSimulate(dir string) error {
+	if err := syncDir(dir); !errors.Is(err, errDirSyncUnsupported) {
+		return err
+	}
+	return nil
+}
+
+func TestWriterEntryRecordsLockOwner(t *testing.T) {
+	// Each writer entry records the lock owner of its lease in the tenure sidecar: a first
+	// writer, a resume and a restore at Open, and a resume and a restore at a promotion.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	prevSync := syncDirFunc
+	syncDirFunc = syncDirOrSimulate
+	t.Cleanup(func() { syncDirFunc = prevSync })
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+
+	first := openFormerLeader(t, localPath, replicaDir, "a1")
+	owners := []string{assertTenureRecorded(t, first)}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		entry    string
+		peer     bool // a peer writes before the entry, so the entry restores
+		restores int64
+	}{
+		{"open", false, 0},
+		{"open", true, 1},
+		{"promote", false, 0},
+		{"promote", true, 1},
+	} {
+		if step.peer {
+			writeAsPeer(t, replicaDir, "p")
+		}
+		db, restores := enterAsWriter(t, step.entry, lock, localPath, replicaDir)
+		assertWriterEntry(t, db, restores, step.restores)
+		owners = append(owners, assertTenureRecorded(t, db))
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[string]bool{}
+	for _, o := range owners {
+		if seen[o] {
+			t.Fatalf("two writer entries recorded the same lock owner %q", o)
+		}
+		seen[o] = true
+	}
+}
+
+// runAcquireWithoutLeading is the sequence that needs a tenure id for each acquire. A
+// yields. B acquires, writes, syncs and crashes. A acquires, and both its restore and
+// its release fail, so the lock holds a lock owner of A under which A led no file. The
+// next acquire of A replaces that lock and must restore.
+func runAcquireWithoutLeading(t *testing.T, entry string) {
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+
+	a, err := Open(ctx, Config{
+		LocalPath: localPath, BackupTo: replicaDir, Role: RoleWriter, Owner: "node",
+		LeaseTTL: time.Minute, OnDemandPromotion: true, Migrations: []string{itemsSchema},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ExecContext(ctx, `INSERT INTO items (name) VALUES ('a1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.YieldLease(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b := openPeerWriter(t, replicaDir, "b1")
+	simulateCrash(t, b)
+
+	lock.expire()
+	restoreFails := installRestoreFailSwitch(t)
+	restoreFails.Store(true)
+	a.leaser.(*fakeLeaser).releaseFails.Store(true)
+	if ok, err := a.TryPromote(ctx); ok || err == nil {
+		t.Fatalf("test setup: TryPromote = (%v, %v), want a failed restore", ok, err)
+	}
+	restoreFails.Store(false)
+	a.leaser.(*fakeLeaser).releaseFails.Store(false)
+	lock.mu.Lock()
+	held := lock.lease.Owner
+	lock.mu.Unlock()
+	if recorded, _ := readTenure(localPath + ".leasegen"); !strings.HasPrefix(held, "node#") || held == recorded {
+		t.Fatalf("test setup: the lock holds %q and the sidecar %q, want a lock owner of node that the sidecar does not hold", held, recorded)
+	}
+
+	var db *DB
+	var restores int64
+	switch entry {
+	case "promote":
+		lock.expire()
+		restoreN := installRestoreCounter(t)
+		if ok, err := a.TryPromote(ctx); !ok || err != nil {
+			t.Fatalf("TryPromote = (%v, %v), want (true, nil)", ok, err)
+		}
+		db, restores = a, restoreN.Load()
+	case "open":
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, restores = enterAsWriter(t, "open", lock, localPath, replicaDir)
+	}
+	if owner, existed := db.leaser.(replacedOwnerReporter).replacedOwner(); owner != held || !existed {
+		t.Fatalf("test setup: replaced owner (%q, %v), want (%q, true)", owner, existed, held)
+	}
+	assertWriterEntry(t, db, restores, 1)
+	if got := strings.Join(itemNames(t, db), ","); got != "a1,b1" {
+		t.Fatalf("after the entry the writer reads %s, want a1,b1", got)
+	}
+	finishNode(t, db, replicaDir, "a1", "b1")
+}
+
+func TestOpenDirectAcquireWithoutLeadingRestores(t *testing.T) {
+	runAcquireWithoutLeading(t, "open")
+}
+
+func TestPromoteAcquireWithoutLeadingRestores(t *testing.T) {
+	runAcquireWithoutLeading(t, "promote")
+}
+
+// dirSyncHook counts the directory syncs of a writer entry, and records whether the
+// tenure sidecar beside localPath already held the lock owner of lock at a sync.
+type dirSyncHook struct {
+	syncs          atomic.Int64
+	recordedAtSync atomic.Bool
+	err            atomic.Value // a syncResult; its nil error runs syncDirOrSimulate
+}
+
+// syncResult is the error that a dirSyncHook returns.
+type syncResult struct{ err error }
+
+// installDirSyncHook routes syncDirFunc through a new dirSyncHook.
+func installDirSyncHook(t *testing.T, lock *fakeLock, localPath string) *dirSyncHook {
+	t.Helper()
+	h := &dirSyncHook{}
+	prev := syncDirFunc
+	syncDirFunc = func(dir string) error {
+		h.syncs.Add(1)
+		lock.mu.Lock()
+		owner := lock.lease.Owner
+		lock.mu.Unlock()
+		if got, _ := readTenure(localPath + ".leasegen"); got == owner {
+			h.recordedAtSync.Store(true)
+		}
+		if r, _ := h.err.Load().(syncResult); r.err != nil {
+			return r.err
+		}
+		return syncDirOrSimulate(dir)
+	}
+	t.Cleanup(func() { syncDirFunc = prev })
+	return h
+}
+
+func TestRestoredEntryWithoutDirSyncRecordsNoTenure(t *testing.T) {
+	// Every writer entry syncs the directory before it records its tenure, so a power
+	// loss cannot keep the new sidecar beside an old file. When the sync fails, the entry
+	// removes the sidecar and records none. Where a directory sync is not supported, an
+	// entry that resumed records its tenure, and an entry that restored records none.
+	for _, entry := range []string{"open", "promote"} {
+		for _, restored := range []bool{true, false} {
+			for _, tc := range []struct {
+				name    string
+				syncErr error
+			}{
+				{"sync succeeds", nil},
+				{"sync fails", errors.New("dir sync boom")},
+				{"sync unsupported", errDirSyncUnsupported},
+			} {
+				kind := "resumed"
+				if restored {
+					kind = "restored"
+				}
+				t.Run(entry+": "+kind+": "+tc.name, func(t *testing.T) {
+					lock := &fakeLock{}
+					installFakeLeaser(t, lock)
+					replicaDir := "file://" + t.TempDir()
+					localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+					// The setup syncs, so it records a tenure on every platform.
+					hook := installDirSyncHook(t, lock, localPath)
+					if err := openFormerLeader(t, localPath, replicaDir, "a1").Close(); err != nil {
+						t.Fatal(err)
+					}
+					var wantRestores int64
+					if restored {
+						writeAsPeer(t, replicaDir, "p1") // the next entry restores
+						wantRestores = 1
+					}
+					hook.syncs.Store(0)
+					hook.recordedAtSync.Store(false)
+					hook.err.Store(syncResult{tc.syncErr})
+
+					db, restores := enterAsWriter(t, entry, lock, localPath, replicaDir)
+					defer db.Close()
+					assertWriterEntry(t, db, restores, wantRestores)
+					if hook.syncs.Load() == 0 {
+						t.Fatal("the entry did not sync the directory")
+					}
+					if hook.recordedAtSync.Load() {
+						t.Fatal("the entry recorded its tenure before the directory sync")
+					}
+					if tc.syncErr == nil || (errors.Is(tc.syncErr, errDirSyncUnsupported) && !restored) {
+						assertTenureRecorded(t, db)
+						return
+					}
+					if _, err := os.Stat(localPath + ".leasegen"); !os.IsNotExist(err) {
+						t.Fatalf("tenure sidecar after a failed sync: stat error %v, want not exist", err)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("restore with a failed sync, yield, promotion with a working sync", func(t *testing.T) {
+		// The restore records no tenure, and the yield writes a clean marker. The promotion
+		// resumes by that marker, and records its tenure only after a directory sync.
+		lock := &fakeLock{}
+		installFakeLeaser(t, lock)
+		ctx := context.Background()
+		replicaDir := "file://" + t.TempDir()
+		localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+		if err := openFormerLeader(t, localPath, replicaDir, "a1").Close(); err != nil {
+			t.Fatal(err)
+		}
+		writeAsPeer(t, replicaDir, "p1")
+		hook := installDirSyncHook(t, lock, localPath)
+		hook.err.Store(syncResult{errors.New("dir sync boom")})
+		restoreN := installRestoreCounter(t)
+		a, err := Open(ctx, Config{
+			LocalPath: localPath, BackupTo: replicaDir, Role: RoleWriter, Owner: "node",
+			LeaseTTL: time.Minute, OnDemandPromotion: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Close()
+		assertWriterEntry(t, a, restoreN.Load(), 1)
+		if _, err := os.Stat(localPath + ".leasegen"); !os.IsNotExist(err) {
+			t.Fatalf("test setup: tenure sidecar after a failed sync: stat error %v, want not exist", err)
+		}
+		if err := a.YieldLease(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		hook.err.Store(syncResult{})
+		hook.syncs.Store(0)
+		restoreN = installRestoreCounter(t)
+		if ok, err := a.TryPromote(ctx); !ok || err != nil {
+			t.Fatalf("TryPromote = (%v, %v), want (true, nil)", ok, err)
+		}
+		assertWriterEntry(t, a, restoreN.Load(), 0)
+		if hook.syncs.Load() == 0 {
+			t.Fatal("the promotion that resumed did not sync the directory")
+		}
+		if hook.recordedAtSync.Load() {
+			t.Fatal("the promotion recorded its tenure before the directory sync")
+		}
+		assertTenureRecorded(t, a)
+	})
 }
