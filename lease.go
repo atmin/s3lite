@@ -414,13 +414,14 @@ func (db *DB) doYield(ctx context.Context) error {
 	// unchanged openDirectNeedsRestore path. Best-effort like Close: a failed marker only
 	// costs a re-promote/restart a conservative restore, never a wrong resume. The same
 	// probe seeds lastRefreshPos so the first follower-refresh tick is a no-op unless a
-	// successor writes.
+	// successor writes. The marker is written only while the lease is still live after
+	// the probe: a probe that outlived the lease may report the position of a successor.
 	syncedTXID, probeErr := db.latestReplicaTXID(ctx)
 	if probeErr != nil {
 		db.logger.Warn("s3lite: yield: reading synced replica position failed; a restart/re-promote will restore", "error", probeErr)
 		syncedTXID = 0
-	} else if err := writeCleanShutdown(db.cleanShutdownPath(), syncedTXID); err != nil {
-		db.logger.Warn("s3lite: yield: writing clean-shutdown marker failed; a restart/re-promote will restore", "error", err)
+	} else {
+		db.writeCleanMarkerUnderLease(newLease, syncedTXID, "yield")
 	}
 
 	// 6. Release the lock last (If-Match delete), after the sync — a successor only takes
@@ -445,6 +446,23 @@ func (db *DB) doYield(ctx context.Context) error {
 	}
 	db.logger.Info("s3lite: yielded lease; now a follower", "synced_txid", uint64(syncedTXID))
 	return nil
+}
+
+// writeCleanMarkerUnderLease writes the clean marker at txid, the replica position that a
+// probe returned after the final sync. It writes it only when lease is still before its
+// safe renewal deadline, ExpiresAt minus LeaseTTL/6. A probe that returns later may have
+// outlived the lease, and a successor may have written in the meantime: a marker at that
+// position would prove a file without the writes of the successor. So the marker is
+// skipped, and the next writer entry restores unless the tenure proof holds.
+func (db *DB) writeCleanMarkerUnderLease(lease *litestream.Lease, txid ltx.TXID, op string) {
+	if deadline := lease.ExpiresAt.Add(-db.leaseTTL / 6); !time.Now().Before(deadline) {
+		db.logger.Warn("s3lite: "+op+": the replica probe outlived the lease; writing no clean-shutdown marker, so a restart/re-promote will restore",
+			"deadline", deadline)
+		return
+	}
+	if err := writeCleanShutdown(db.cleanShutdownPath(), txid); err != nil {
+		db.logger.Warn("s3lite: "+op+": writing clean-shutdown marker failed; a restart/re-promote will restore", "error", err)
+	}
 }
 
 // syncAndWaitFunc performs the yield's final durable flush. It is a package var so tests

@@ -6648,3 +6648,135 @@ func TestRestoredEntryWithoutDirSyncRecordsNoTenure(t *testing.T) {
 		assertTenureRecorded(t, a)
 	})
 }
+
+// --- The clean marker under a live lease (#10) ------------------------------------------
+
+// installLateProbe arms a one-shot replica probe. The next probe sleeps until the lease
+// of ttl is past its safe renewal deadline, expires the lock, runs during (if set), and
+// then returns the real probe. Later probes, and probes inside during, run the real one.
+func installLateProbe(t *testing.T, lock *fakeLock, ttl time.Duration, during func()) *atomic.Bool {
+	t.Helper()
+	var armed atomic.Bool
+	prev := replicaLatestTXIDFunc
+	replicaLatestTXIDFunc = func(ctx context.Context, c litestream.ReplicaClient) (ltx.TXID, error) {
+		if armed.CompareAndSwap(true, false) {
+			time.Sleep(ttl)
+			lock.expire()
+			if during != nil {
+				during()
+			}
+		}
+		return prev(ctx, c)
+	}
+	t.Cleanup(func() { replicaLatestTXIDFunc = prev })
+	return &armed
+}
+
+// openShortLeaseWriter opens the writer "w" over localPath with a lease of ttl.
+func openShortLeaseWriter(t *testing.T, localPath, replicaDir string, ttl time.Duration, names ...string) *DB {
+	t.Helper()
+	ctx := context.Background()
+	db, err := Open(ctx, Config{
+		LocalPath: localPath, BackupTo: replicaDir, Role: RoleWriter, Owner: "w",
+		LeaseTTL: ttl, OnDemandPromotion: true, Migrations: []string{itemsSchema},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range names {
+		if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return db
+}
+
+// assertNoCleanMarker checks that no clean marker is beside localPath.
+func assertNoCleanMarker(t *testing.T, localPath string) {
+	t.Helper()
+	if _, ok := readCleanShutdown(localPath + ".cleanshutdown"); ok {
+		t.Fatal("a probe that outlived the lease wrote a clean marker")
+	}
+}
+
+func TestYieldLateProbeWritesNoCleanMarker(t *testing.T) {
+	// The probe of the yield returns after the lease passed its safe renewal deadline, so
+	// the yield writes no clean marker.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	const ttl = 900 * time.Millisecond
+	localPath := filepath.Join(t.TempDir(), "w.sqlite3")
+	db := openShortLeaseWriter(t, localPath, "file://"+t.TempDir(), ttl, "v1")
+	defer db.Close()
+
+	installLateProbe(t, lock, ttl, nil).Store(true)
+	_ = db.YieldLease(context.Background()) // the release may fail; the marker is the point
+	if db.IsLeader() {
+		t.Fatal("the instance must not lead after the yield")
+	}
+	assertNoCleanMarker(t, localPath)
+}
+
+func TestCloseLateProbeWritesNoCleanMarker(t *testing.T) {
+	// The probe of Close returns after the lease passed its safe renewal deadline, so
+	// Close writes no clean marker.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	const ttl = 900 * time.Millisecond
+	localPath := filepath.Join(t.TempDir(), "w.sqlite3")
+	db := openShortLeaseWriter(t, localPath, "file://"+t.TempDir(), ttl, "v1")
+
+	installLateProbe(t, lock, ttl, nil).Store(true)
+	_ = db.Close() // the release may fail; the marker is the point
+	assertNoCleanMarker(t, localPath)
+}
+
+func TestYieldLateProbeThenPeerWriteRestores(t *testing.T) {
+	// The probe of the yield outlives the lease. A peer takes the expired lease, writes and
+	// closes before the probe returns, so the probe sees the position of the peer. A marker
+	// at that position would prove a file without the row of the peer. With no marker, the
+	// next acquire of the instance restores.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	const ttl = 900 * time.Millisecond
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "w.sqlite3")
+	db := openShortLeaseWriter(t, localPath, replicaDir, ttl, "v1")
+	defer db.Close()
+
+	var peerErr error
+	peerDone := make(chan struct{})
+	late := installLateProbe(t, lock, ttl, func() {
+		defer close(peerDone)
+		p, err := Open(ctx, Config{
+			LocalPath: filepath.Join(t.TempDir(), "peer.sqlite3"), BackupTo: replicaDir,
+			Role: RoleWriter, Owner: "peer", LeaseTTL: time.Minute, Migrations: []string{itemsSchema},
+		})
+		if err != nil {
+			peerErr = err
+			return
+		}
+		if _, peerErr = p.ExecContext(ctx, `INSERT INTO items (name) VALUES ('peer')`); peerErr == nil {
+			peerErr = p.Close()
+		}
+	})
+	late.Store(true)
+	_ = db.YieldLease(ctx)
+	<-peerDone
+	if peerErr != nil {
+		t.Fatalf("peer write: %v", peerErr)
+	}
+	assertNoCleanMarker(t, localPath)
+
+	restoreN := installRestoreCounter(t)
+	if ok, err := db.TryPromote(ctx); !ok || err != nil {
+		t.Fatalf("TryPromote = (%v, %v), want (true, nil)", ok, err)
+	}
+	if n := restoreN.Load(); n != 1 {
+		t.Fatalf("restoreDBFunc was called %d times, want 1", n)
+	}
+	if got := strings.Join(itemNames(t, db), ","); got != "v1,peer" {
+		t.Fatalf("after the promotion the writer reads %s, want v1,peer", got)
+	}
+}

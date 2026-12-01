@@ -769,12 +769,13 @@ func (db *DB) CloseContext(ctx context.Context) error {
 	// the leader of an s3-leased replica and every durable flush above succeeded — then
 	// the replica reflects all our committed writes. Best-effort: a failed marker forces
 	// a conservative restore on the next open, never a wrong resume, so it must not fail
-	// Close.
-	if db.leaser != nil && wasLeader && firstErr == nil {
+	// Close. The marker is written only while the lease is still live after the probe
+	// (see writeCleanMarkerUnderLease).
+	if db.leaser != nil && wasLeader && firstErr == nil && db.lease != nil {
 		if txid, err := db.latestReplicaTXID(ctx); err != nil {
 			db.logger.Warn("s3lite: recording clean-shutdown marker failed; next restart will restore", "error", err)
-		} else if err := writeCleanShutdown(db.cleanShutdownPath(), txid); err != nil {
-			db.logger.Warn("s3lite: writing clean-shutdown marker failed; next restart will restore", "error", err)
+		} else {
+			db.writeCleanMarkerUnderLease(db.lease, txid, "close")
 		}
 	}
 	// Drop the private follower cache (only followers created it; a no-op otherwise).
