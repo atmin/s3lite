@@ -20,7 +20,16 @@ handoff settles, at most one live instance reports `IsLeader()`.
 
 *Enforced by:* `TestAutoMutualExclusion`, `TestConcurrentAutoOpenSingleLeader`,
 `TestWriterFailsWhenLeaseHeld`, and the chaos soak's invariant 1
-(`TestChaosSingleWriterDurability`). Over real S3: `TestLeaseMutualExclusionAndHandoffS3`.
+(`TestChaosSingleWriterDurability`). A slow writer entry keeps the lease, so a peer gets
+`LeaseExistsError` meanwhile: `TestOpenDirectSlowRestoreKeepsLease`,
+`TestPromoteSlowRestoreKeepsLease`, `TestOpenDirectSlowMigrationKeepsLease` and
+`TestPromoteSlowReplicationStartKeepsLease`. A lock that a peer replaces during the entry
+leaves no replication running:
+`TestOpenDirectLockReplacedDuringEntryFails` (in every role) and
+`TestPromoteLockReplacedDuringEntryStaysFollower` (a read-only follower that serves
+reads). Over real S3: `TestLeaseMutualExclusionAndHandoffS3` and
+`TestSlowRestoreKeepsLeaseS3` (a restore that outlives `LeaseTTL`, and a peer that tries
+to open as a writer after the first expiry time).
 
 ## 2. Fencing timing — a stalled writer steps down before its lease expires
 
@@ -30,16 +39,69 @@ bounded by a deadline derived from the held lease (`ExpiresAt - LeaseTTL/6`); a 
 that hangs (an S3 black hole) forces a demotion rather than stalling past expiry. A
 renew interrupted by `Close` is a shutdown, not a lost lease, and does not demote.
 
-One inherent limit: expiry judgments compare `ExpiresAt` (stamped from the holder's
-clock at acquire/renew time) against each instance's local clock, so severe clock
-skew between instances erodes the fencing margin. The `LeaseTTL/6` deadline margin
-absorbs modest skew; keep instance clocks NTP-disciplined and do not run TTLs short
-enough that expected skew is a meaningful fraction of them.
+**The rule holds from the acquire on.** A writer entry is the work between a successful
+acquire and the moment that the lease loop owns the lease: the restore decision, the
+restore, the record of the tenure, the start of replication and the migrations. It runs
+at `Open` and at each promotion. A slow step must not outlive the lease, so the entry
+runs under a **keeper**:
+
+- The keeper is a goroutine that renews the lease at once after the acquire, and then
+  every `LeaseTTL/3`. An acquire can be slow, and its lease is stamped before the request
+  leaves, so the first renewal does not wait.
+- Each renewal is bounded by the safe renewal deadline of the lease that the keeper
+  holds, `ExpiresAt - LeaseTTL/6`.
+- The keeper is live while no renewal failed and the time is before that deadline. Every
+  error of a renewal counts as a lost lease, except a shutdown by `Close`.
+- Every step of the entry that takes a context takes the context of the keeper. A keeper
+  that is not live cancels it. The two sidecar writes take no context.
+
+The entry has a fixed order. After the restore, it removes the position sidecar and
+records the tenure, because both writes sync a file and can block. Then it starts
+replication, and then it opens the writable handle and runs the migrations. After each
+step it checks the keeper. When the keeper is not live, the entry stops the replication
+that it started, with no final sync, and sets the handle read-only, as a demotion does.
+It then releases the newest lease: the result of the last renewal that succeeded. `Open`
+returns an error that wraps `litestream.ErrLeaseNotHeld`, in every role. A promotion
+leaves a read-only follower and returns the same error. An entry that the caller or
+`Close` cancels returns the error of the context, or `ErrClosed`, instead.
+
+**The handoff.** The entry stops the keeper and renews once more. A response can be
+slow, so the entry accepts a renewed lease only when its safe renewal deadline is more
+than `LeaseTTL/3` away, and renews again otherwise. When no such lease arrives before the
+deadline, the entry fails. Only then does it publish the lease and the leadership
+together. So the lease loop sees a leader only with a lease that outlives its first tick.
+`OnPromote` runs after the publication. `Close` cancels a running entry of a promotion,
+also one that still waits for its acquire, and waits for it to end.
+
+Four limits remain:
+
+- A step that ignores its context delays the stop of replication until the step returns.
+- The handle turns writable before the entry ends: a promotion turns it writable when it
+  swaps the local file, before replication starts. A write that a caller makes then is
+  lost when the entry fails.
+- A process that stops for longer than `LeaseTTL` between a check of the keeper and its
+  next action is not fenced. A leader has the same limit between two renewals.
+- Expiry judgments compare `ExpiresAt` (stamped from the holder's clock at acquire/renew
+  time) against each instance's local clock, so severe clock skew between instances
+  erodes the fencing margin. The `LeaseTTL/6` deadline margin absorbs modest skew; keep
+  instance clocks NTP-disciplined and do not run TTLs short enough that expected skew is
+  a meaningful fraction of them.
 
 *Enforced by:* `TestBlockingRenewDemotesBeforeExpiry`,
-`TestShutdownDuringRenewDoesNotDemote`, `TestLeaseLossDemotesWriter`. Over real S3:
-`TestLeaseStealFencesWriterS3` (a foreign lock replacement fails the holder's next
-renew, which demotes and fences, and the successor continues the generation sequence).
+`TestShutdownDuringRenewDoesNotDemote`, `TestLeaseLossDemotesWriter`. The keeper —
+`TestLeaseKeeperRenewsAtStart`, `TestLeaseKeeperRenews`,
+`TestLeaseKeeperStopsWhenLockIsReplaced`, `TestLeaseKeeperStopsWhenRenewBlocks`,
+`TestLeaseKeeperStopReturnsNewestLease` and `TestLeaseKeeperLeavesNoGoroutine`. The
+writer entry — `TestOpenDirectBlockedRenewDuringRestoreFails` (a blocked renewal stops
+the entry before the lease expires), `TestEntryErrorAfterRenewReleasesLock` (an entry
+that fails for its own reason returns its own error and releases the newest lease, also
+after a handoff renewal), `TestSlowAcquireResponseKeepsLeaseOrFails`; the handoff —
+`TestFirstLoopRenewAfterEntrySucceeds`, `TestLoopDoesNotRenewBeforeHandoff` and
+`TestSlowHandoffRenewalRenewsAgainOrFails`; `Close` during an entry —
+`TestCloseDuringTryPromote`, `TestCloseDuringLoopPromote` and
+`TestCloseDuringBlockedAcquire`. Over real S3: `TestLeaseStealFencesWriterS3` (a foreign
+lock replacement fails the holder's next renew, which demotes and fences, and the
+successor continues the generation sequence).
 
 ## 3. Demotion fences the cached handle, including in-flight transactions
 
@@ -145,7 +207,10 @@ and no local write followed. An absent or unreadable sidecar proves nothing.
 `TestFollowerRefreshStaleTempFailureKeepsServing`,
 `TestFollowerRefreshReestablishesWhenFollowFileUnusable`,
 `TestFollowerRefreshEqualsFullRestore`, `TestFollowNeedsReestablish`,
-`TestPromoteRestoreFailureLeavesServingFollower`. The synchronous entry point —
+`TestPromoteRestoreFailureLeavesServingFollower`,
+`TestPromoteEmptyReplicaCancelledKeepsLocalFile` (a promotion against an empty replica
+builds the empty database beside the live file, so a promotion that is cancelled before
+that database replaces the live file keeps it). The synchronous entry point —
 `TestRefreshPullsOnDemand` (advance, no-op, read-only, `OnRefresh` exactly on advance,
 with no interval configured), `TestRefreshOnWriterIsNoOp`,
 `TestRefreshRacesPromotionAndLoop` (concurrent `Refresh` × `TryPromote` × interval tick

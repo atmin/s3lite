@@ -141,8 +141,15 @@ the instance is simply the sole writer — leasing is neither needed nor possibl
 
 The holder renews at `LeaseTTL/3` (default TTL 30s); a holder that cannot renew
 **stops replicating immediately** (before the TTL could let anyone else acquire),
-so two writers never overlap. `Close` releases the lease so a successor takes over
-at once instead of waiting out the TTL.
+so two writers never overlap. The renewals start at the acquire, so a restore, a start
+of replication or a migration inside `Open` or a promotion can take longer than
+`LeaseTTL`. When a renewal fails before `Open` or a promotion ends, the instance stops
+replicating once its current step returns: `Open` fails in every role, and a promotion
+leaves a read-only follower. Both return an error that wraps
+`litestream.ErrLeaseNotHeld` (INVARIANTS.md #2). A promotion that its context or `Close`
+ends returns the error of the context, or `ErrClosed`.
+`RoleAuto` does not fall back to a follower then; a later `Open` can. `Close` releases
+the lease so a successor takes over at once instead of waiting out the TTL.
 
 `lock.json` records the owner of the lease as `<Config.Owner>#<tenure id>`. The tenure
 id is 16 random bytes in hex, new at each acquire, and kept by every renewal of that
