@@ -416,8 +416,10 @@ open while a peer holds the lease. It is packaging, not architecture — a REPL 
   a multi-GB first start, and the lifecycle log narrates promote/yield/restore.
 
 The local copy defaults to a stable path under your user cache directory keyed by
-the replica URL, so reopening the same URL resumes it rather than downloading it
-again (`--local` overrides). S3 settings come from `--endpoint`/`--region`/
+the replica URL, so reopening the same URL reuses it (`--local` overrides). A
+follower catches the copy up incrementally. A reopen that takes the lease resumes the
+copy in place only when the copy provably holds the latest replica position, and
+downloads the replica first otherwise (INVARIANTS.md #9). S3 settings come from `--endpoint`/`--region`/
 `--access-key-id`/`--secret-access-key`, falling back to the AWS variables below;
 `--key-file` supplies the client-side encryption key for an encrypted replica.
 `s3lite --help` is the full list.

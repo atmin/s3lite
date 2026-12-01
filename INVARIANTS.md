@@ -117,6 +117,29 @@ the replica. The full walk survives as the fallback for the one state that argum
 not cover — an empty level 0 with data above it, which litestream's own retention never
 produces but an external bucket lifecycle policy could.
 
+A follower refreshes from the position of its **local file**, not from the replica
+position at `Open`, so a file kept between runs catches up on its first refresh. The
+position lives in `<LocalPath>.replicapos`, one TXID of the `BackupTo` replica. It means:
+the replica produced the local file, the file holds every transaction up to that TXID,
+and no local write followed. An absent or unreadable sidecar proves nothing.
+
+- **Writes.** `Open` writes it after it restores a missing file from `BackupTo`. The
+  probe runs before the restore, so the file holds at least that position. After a
+  failed probe, or a restore from another `RestoreFrom`, `Open` writes none. A refresh
+  that publishes empties it, replaces the local file, syncs the directory, and only then
+  writes the position it reached. So the sidecar is never ahead of the file. Where a
+  directory cannot be synced (Windows) it stays empty.
+- **Removal.** Every writable open removes it, the leader and the unleased writer
+  alike, because local writes make it false. The removal empties and syncs it first, so
+  a power loss cannot bring it back.
+- **Seed.** A follower seeds from the sidecar. Without one, a reopened file uses the
+  clean marker of a former leader. A crashed former leader (a lease generation and no
+  marker) uses the latest replica position, so a refresh over an unchanged replica keeps
+  its unshipped tail for the next writer entry. If that probe fails, the seed stays 0,
+  and the first refresh that reaches the replica replaces the tail. Any other file seeds
+  0, so its first refresh fetches. A missing proof costs a redundant fetch, never a
+  missed write.
+
 *Enforced by:* `TestFollowerRefreshSeesNewWrites`, `TestFollowerRefreshIsIncremental`,
 `TestFollowerRefreshAdvanceFailureKeepsState`, `TestFollowerRefreshNoOpWhenUnchanged`,
 `TestFollowerRefreshStaleTempFailureKeepsServing`,
@@ -131,7 +154,16 @@ The probe — `TestReplicaLatestTXIDSeesEveryLevel` (a transaction compacted out
 is still seen, and a snapshot ahead of level 0 is too),
 `TestReplicaLatestTXIDListingBudget` (the two-listing budget, and the walk only when
 level 0 is empty), `TestProbeClientIsReusedAcrossProbes` and
-`TestProbeClientInitFailureIsNotCached`.
+`TestProbeClientInitFailureIsNotCached`. The position of the local file —
+`TestFollowerRestoreWritesReplicaPos` (from `BackupTo`, from another `RestoreFrom`, after
+a failed probe), `TestFollowerRefreshWritesReplicaPos`, `TestFailedCopyKeepsReplicaPos`,
+`TestFailedPublishLeavesEmptyReplicaPos`, `TestWritableOpenRemovesReplicaPos` (a leader,
+a promotion, an unleased writer), `TestReopenedFollowerRefreshSeesMissedWrites`,
+`TestReopenedCleanLeaderAsFollowerSeesMissedWrites`,
+`TestReopenedFollowerRefreshNoOpWhenCurrent`, `TestReopenedUnprovenFileRefreshFetches`,
+`TestReopenedCrashedLeaderAsFollowerSeedsFromReplica` and
+`TestNewFollowerSeesWriteBetweenRestoreAndSeed`. Over real S3:
+`TestKeptCopiesAlternateS3`.
 
 ## 7. The stable `*sql.DB` is never reassigned
 
@@ -196,10 +228,28 @@ mere loss). The rule holds whichever way the writer re-enters:
   `<LocalPath>.cleanshutdown` with the replica position it synced to; if that marker is
   present and the replica has not advanced past it, no other writer wrote since, so the
   local file still equals the replica — resume for free, no re-download). A generation
-  gap, an advanced replica, a missing/garbage marker, or an unreadable replica restores. A
-  local file that was never a leased leader here (no recorded generation) is a fresh or
-  externally-seeded start, not a returning writer, so it resumes in place unchanged —
-  divergence for a brought-in file is out of scope (the lease is the multi-writer boundary).
+  gap, an advanced replica, a missing/garbage marker, or an unreadable replica restores.
+
+**A local file with no recorded lease generation** is not a returning writer, but it can
+still lack transactions of the replica: a follower's kept copy, a file that `Open` just
+restored while a peer wrote, or a file from outside. It must prove that it is current
+before it leads at `Open`, by the position sidecar of #6:
+
+- A sidecar equal to the latest replica position resumes in place.
+- No readable sidecar and an empty replica also resume: that is a first writer.
+- Every other case restores, and so does a failed probe. So such a file cannot take the
+  lease while the replica is unreachable, and a file copied beside a filled replica is
+  replaced by the replica.
+
+**A published refresh ends the former tenure.** After the copy to the temporary file
+succeeds, and before the local file is replaced, the refresh removes `.leasegen`, the
+clean marker and the litestream state. They describe the replaced file: a `.leasegen`
+left beside it would let the generation proof resume a kept copy after a peer wrote.
+From then on the file is a kept copy, and the rule above guards it. A copy that fails
+leaves them untouched, so a crashed former leader keeps the proof of its unshipped tail.
+
+One local path belongs to one replica. The position sidecar and the clean marker hold a
+TXID, not the identity of a replica, so neither proves anything about another `BackupTo`.
 
 So the sub-second loss window is at risk only on real machine loss or a true failover,
 never on a plain process restart or clean restart; and a genuine takeover is always
@@ -236,8 +286,8 @@ Consumers on v0.6.0 or earlier should upgrade.
 The mirror of "a resumed tail must ship" is "a *restored* lineage must ship cleanly."
 A restore discards this machine's local lineage for the replica's, so it clears not just
 the SQLite files but litestream's local position — the L0 LTX files under
-`.<name>-litestream/` that `db.Pos()` resumes from (`removeLitestreamMeta`, called only
-by the two restore paths, never by a resume). Left behind, that position belongs to the
+`.<name>-litestream/` that `db.Pos()` resumes from (`removeLitestreamMeta`, called by the
+two restore paths and by a follower's publish, never by a resume). Left behind, that position belongs to the
 discarded lineage and can sit *ahead of* the restored replica (a crashed leader's monitor
 captures WAL frames into local L0 before the separate replica upload ships them); the
 next writer would then resume from it and ship the discarded tail back over the
@@ -268,7 +318,17 @@ count) and is additionally pinned by `TestOpenFreshFirstWriterReportsRestored` (
 first-ever entry reads restored) and `TestFollowerReportsNoPromoteOutcome` (`ok == false`
 before any promotion). The promote-path clean-marker proof (the #9 extension that lets a
 cleanly *yielded* instance re-promote in place) is pinned by `TestYieldedRepromotesInPlace`
-and `TestYieldPeerWroteRepromoteRestores` (see #10).
+and `TestYieldPeerWroteRepromoteRestores` (see #10). A file with no lease generation —
+`TestOpenDirectKeptCopyStaleRestores`, `TestOpenDirectKeptCopyCurrentResumes`,
+`TestOpenDirectKeptCopyOfEmptyReplicaRestores`, `TestOpenDirectKeptCopyProbeFailureRestores`,
+`TestOpenDirectUnprovenFileOnEmptyReplicaResumes`,
+`TestOpenDirectUnprovenFileOnFilledReplicaRestores` and
+`TestOpenRestoreThenPeerWriteRestoresAgain`, each asserting `LastPromoteOutcome()` and,
+for a restore, that a new instance reads the rows of both writers. The end of the former
+tenure — `TestFollowerRefreshClearsFormerTenureState`,
+`TestOpenDirectRefreshedFormerLeaderRestores` (the next generation is one above the
+recorded one, and the writer still restores) and `TestFailedCopyKeepsFormerTenureState`.
+Over real S3: `TestKeptCopiesAlternateS3`.
 
 ## 10. `YieldLease` is a clean handoff, never a data hazard
 
