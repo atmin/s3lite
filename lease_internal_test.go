@@ -3255,7 +3255,7 @@ func TestRefreshAfterCloseIsClosed(t *testing.T) {
 	}
 }
 
-// --- Item 2: local-ahead promote (lease-generation self-succession) -------------
+// --- Item 2: local-ahead promote (self-succession by the tenure proof) ----------
 
 // simulateCrash stops an instance the way a hard kill would: goroutines are torn down
 // and files left on disk, but WITHOUT the clean shutdown's final replica sync or lease
@@ -3523,7 +3523,7 @@ func TestPromoteSelfSuccessionKeepsLocalTail(t *testing.T) {
 func TestPromoteTakeoverRestores(t *testing.T) {
 	// If another instance acquired the lease after our crash (a takeover), the replica
 	// lineage may have moved on and our local file could be a fork. Promotion must
-	// restore rather than ship the fork — detected purely by the generation gap.
+	// restore rather than ship the fork — detected by the tenure proof, which fails.
 	lock := &fakeLock{}
 	installFakeLeaser(t, lock)
 	restoreN := installRestoreCounter(t)
@@ -3568,8 +3568,8 @@ func TestPromoteTakeoverRestores(t *testing.T) {
 	if !promoted || !w2.IsLeader() {
 		t.Fatal("w2 should have promoted itself")
 	}
-	// Generation jumped to 3 (our tenure was 1), so the guard restores rather than
-	// resuming a possibly-forked local file.
+	// The acquire replaced the lock of "other", not the lock of our tenure, so the guard
+	// restores rather than resuming a possibly-forked local file.
 	if n := restoreN.Load(); n != 1 {
 		t.Fatalf("takeover must restore exactly once; restoreDBFunc was called %d times", n)
 	}
@@ -3652,7 +3652,7 @@ func TestPromoteTakeoverClearsStaleLitestreamState(t *testing.T) {
 			staleLocal, replicaPos)
 	}
 
-	// w2 promotes into the free lease; the generation gap forces a restore.
+	// w2 promotes into the free lease; the failed tenure proof forces a restore.
 	restoreN := installRestoreCounter(t)
 	promoted, err := w2.tryPromoteOnce(ctx)
 	if err != nil {
@@ -3688,7 +3688,7 @@ func TestPromoteTakeoverClearsStaleLitestreamState(t *testing.T) {
 }
 
 func TestPromoteMissingGenerationRestores(t *testing.T) {
-	// Without a recorded generation (the sidecar is gone), self-succession cannot be
+	// Without a tenure sidecar (it is gone), self-succession cannot be
 	// proven, so promotion falls back to the conservative restore.
 	lock := &fakeLock{}
 	installFakeLeaser(t, lock)
@@ -3802,7 +3802,7 @@ func TestOpenDirectCleanRestartResumes(t *testing.T) {
 func TestOpenDirectCrashSelfSuccessionResumesTail(t *testing.T) {
 	// A leased writer that crashes with an unshipped tail and restarts on the same
 	// machine AFTER its lease has expired re-enters via Open-direct (not the loop's
-	// promote). The generation proves self-succession, so it resumes and keeps the tail
+	// promote). The tenure proof proves self-succession, so it resumes and keeps the tail
 	// — the crash-restart durability guarantee must hold whether the lease was still held
 	// (promote path) or already expired (this path) at reopen.
 	lock := &fakeLock{}
@@ -4797,7 +4797,7 @@ func TestOnDemandFollowerNeverBackgroundPromotes(t *testing.T) {
 
 func TestCrashedLeaderStaysEagerUnderOnDemand(t *testing.T) {
 	// The regression guard for on-demand passivity: a crashed ex-leader with an unshipped
-	// tail (.leasegen present, no clean marker) must NOT go passive — passivity would park
+	// tail (a tenure sidecar, no clean marker) must NOT go passive — passivity would park
 	// the tail until a peer's takeover discarded it (silent loss). It enters eager recovery
 	// and keeps BACKGROUND-promoting (no explicit TryPromote), resumes via self-succession,
 	// and ships the tail.
@@ -4830,7 +4830,7 @@ func TestCrashedLeaderStaysEagerUnderOnDemand(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	simulateCrash(t, w1)   // .leasegen present, no marker, lease lingers at generation 1
+	simulateCrash(t, w1)   // tenure sidecar present, no marker, lease lingers at generation 1
 	lock.hold(time.Minute) // keep it "still held" so w2 deterministically opens a follower
 
 	w2, err := Open(ctx, Config{
@@ -5246,7 +5246,7 @@ func TestReopenedCleanLeaderAsFollowerSeesMissedWrites(t *testing.T) {
 	if _, err := a.ExecContext(ctx, `INSERT INTO items (name) VALUES ('a1')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Close(); err != nil { // clean close: the marker and the lease generation stay
+	if err := a.Close(); err != nil { // clean close: the marker and the tenure sidecar stay
 		t.Fatal(err)
 	}
 
@@ -5303,8 +5303,8 @@ func TestReopenedFollowerRefreshNoOpWhenCurrent(t *testing.T) {
 }
 
 func TestReopenedUnprovenFileRefreshFetches(t *testing.T) {
-	// A follower reopens a local file with no proof: no sidecar, no clean marker and no
-	// lease generation. It seeds 0, so its first Refresh fetches the replica.
+	// A follower reopens a local file with no proof: no position sidecar, no clean marker and no
+	// tenure sidecar. It seeds 0, so its first Refresh fetches the replica.
 	ctx := context.Background()
 	replicaDir, insert := startIncrementalLeader(t)
 	insert("v1")
@@ -5338,7 +5338,7 @@ func TestReopenedUnprovenFileRefreshFetches(t *testing.T) {
 }
 
 func TestReopenedCrashedLeaderAsFollowerSeedsFromReplica(t *testing.T) {
-	// A crashed former leader (a lease generation, no clean marker) reopens as a follower.
+	// A crashed former leader (a tenure sidecar, no clean marker) reopens as a follower.
 	// It seeds from the replica, as before, so a refresh against an unchanged replica
 	// keeps the unshipped tail of its local file for the next writer entry.
 	lock := &fakeLock{}
@@ -5447,7 +5447,7 @@ func TestNewFollowerSeesWriteBetweenRestoreAndSeed(t *testing.T) {
 	}
 }
 
-// --- A file with no lease generation proves that it is current before it leads (#9) -----
+// --- A file with no tenure sidecar proves that it is current before it leads (#9) -------
 
 // writeAsPeer opens a writer on a new local path, inserts names, and closes cleanly, so
 // the replica advances and the lease is free again.
@@ -5642,7 +5642,7 @@ func TestOpenDirectKeptCopyProbeFailureRestores(t *testing.T) {
 }
 
 func TestOpenDirectUnprovenFileOnEmptyReplicaResumes(t *testing.T) {
-	// A local file with no sidecar and no lease generation takes the lease at Open over an
+	// A local file with no position sidecar and no tenure sidecar takes the lease at Open over an
 	// empty replica. It is a first writer, so it resumes in place.
 	installFakeLeaser(t, &fakeLock{})
 	replicaDir := "file://" + t.TempDir()
@@ -5656,7 +5656,7 @@ func TestOpenDirectUnprovenFileOnEmptyReplicaResumes(t *testing.T) {
 }
 
 func TestOpenDirectUnprovenFileOnFilledReplicaRestores(t *testing.T) {
-	// A local file with no sidecar and no lease generation takes the lease at Open over a
+	// A local file with no position sidecar and no tenure sidecar takes the lease at Open over a
 	// replica that holds transactions. Nothing proves the file current, so Open restores.
 	installFakeLeaser(t, &fakeLock{})
 	replicaDir := "file://" + t.TempDir()
@@ -5722,7 +5722,7 @@ func TestOpenRestoreThenPeerWriteRestoresAgain(t *testing.T) {
 
 // --- A published refresh ends the former tenure (#9) -------------------------------------
 
-// assertFormerTenureState checks whether the lease generation, the clean marker and the
+// assertFormerTenureState checks whether the tenure sidecar, the clean marker and the
 // litestream state of localPath are present.
 func assertFormerTenureState(t *testing.T, localPath string, wantLeaseGen, wantMarker, wantMeta bool) {
 	t.Helper()
@@ -5731,7 +5731,7 @@ func assertFormerTenureState(t *testing.T, localPath string, wantLeaseGen, wantM
 		path string
 		want bool
 	}{
-		{"lease generation", localPath + ".leasegen", wantLeaseGen},
+		{"tenure sidecar", localPath + ".leasegen", wantLeaseGen},
 		{"clean marker", localPath + ".cleanshutdown", wantMarker},
 		{"litestream state", litestreamMetaPath(localPath), wantMeta},
 	} {
@@ -5794,7 +5794,7 @@ func peerInsert(t *testing.T, p *DB, names ...string) {
 
 func TestFollowerRefreshClearsFormerTenureState(t *testing.T) {
 	// A former leader that refreshes as a follower publishes the replica over its file.
-	// The publish removes the lease generation, the clean marker and the litestream state,
+	// The publish removes the tenure sidecar, the clean marker and the litestream state,
 	// because they describe the replaced file.
 	installFakeLeaser(t, &fakeLock{})
 	ctx := context.Background()
@@ -5858,7 +5858,7 @@ func TestOpenDirectRefreshedFormerLeaderRestores(t *testing.T) {
 
 func TestFailedCopyKeepsFormerTenureState(t *testing.T) {
 	// A crashed former leader reopens as a follower. A refresh whose copy fails must
-	// leave its lease generation and litestream state untouched.
+	// leave its tenure sidecar and litestream state untouched.
 	lock := &fakeLock{}
 	installFakeLeaser(t, lock)
 	ctx := context.Background()

@@ -133,7 +133,7 @@ and no local write followed. An absent or unreadable sidecar proves nothing.
   alike, because local writes make it false. The removal empties and syncs it first, so
   a power loss cannot bring it back.
 - **Seed.** A follower seeds from the sidecar. Without one, a reopened file uses the
-  clean marker of a former leader. A crashed former leader (a lease generation and no
+  clean marker of a former leader. A crashed former leader (a tenure sidecar and no
   marker) uses the latest replica position, so a refresh over an unchanged replica keeps
   its unshipped tail for the next writer entry. If that probe fails, the seed stays 0,
   and the first refresh that reaches the replica replaces the tail. Any other file seeds
@@ -190,7 +190,8 @@ and — for the deadline corollary — `TestConnectHonoursContextDuringSwap` and
 deletes the lock, so the next acquirer resets to 1. It is therefore **not** a durable
 cross-handoff fencing token for external systems — after a clean handoff a consumer
 sees `1 → 2 → 1`. Use it for distinguishing promotions within one instance's lifetime
-and for diagnostics only.
+and for diagnostics only. No proof of s3lite reads the generation: a returning writer
+proves its tenure by lock owners (#9), because a generation can repeat.
 
 *Enforced by:* `TestGenerationResetsOnCleanHandoff`.
 
@@ -203,34 +204,67 @@ successor. It also never does the opposite harm — resuming a local file that a
 has *forked* from, which would ship a divergent lineage over the replica (corruption, not
 mere loss). The rule holds whichever way the writer re-enters:
 
+The primary guard is the **tenure proof**. Each acquire writes a new **lock owner** into
+`lock.json`, `<Config.Owner>#<tenure id>`, where the tenure id is 16 random bytes in hex,
+and each renewal writes the lock owner of its acquire again. Only the holder writes the
+lock, so the lock owner changes at every acquire, and only there. A writer entry records
+its lock owner in the **tenure sidecar** `<LocalPath>.leasegen`, as the line
+`tenure <lock owner>`. The S3 client of the leaser reports the owner of the lock that each
+acquire replaced: the acquire reads the lock and replaces exactly that object with a
+conditional write (`If-Match` on its ETag), so no other write can come between. When the
+replaced owner equals the sidecar, the last acquire before this one is the tenure under
+which the local file was last led, and no other instance can have written since. A tenure
+id is random, so no other acquire writes the same lock owner. The id belongs to the
+acquire, not to the instance: an acquire whose restore and release fail leaves a lock
+owner under which no file was led, and the next acquire of the same instance does not
+match it.
+
+The proof does not read the generation (#8), because a clean release deletes the lock and
+the next acquire starts again at 1. A crashed writer at generation 1, a peer that takes
+generation 2 and closes cleanly, and a third that takes generation 1 and crashes would let
+the first writer return at generation 2, one above its own. Its acquire replaced the lock
+of the third, so the tenure proof fails and it restores. Every case that the proof cannot
+decide fails it: a leaser that does not report the replaced owner, an acquire that created
+the lock, a different owner, and a sidecar that an older build wrote. Such a legacy sidecar
+holds a number without the word `tenure`. A caller could have set `Config.Owner` to that
+number, so the content is never compared, but the file still marks a former leader.
+
+The rule holds whichever way the writer re-enters:
+
 - **Via the loop's `promote()`** — the instance came back a follower and promotes (its
   lease was still *held* at reopen, or it cleanly `YieldLease`d and re-promotes on demand).
-  The primary guard is the lease **generation**: only the holder writes, so a fork requires
-  an acquire (which bumps the generation), and the local file resumes *in place* on
-  **self-succession** — the just-acquired generation is exactly one past the generation the
-  local tail was written under (recorded in `<LocalPath>.leasegen` while leader). The
-  generation check leans on #8 only where it is reliable — it *succeeds* only when the prior
-  lock survived (held, then expired), never after a clean release, which resets it to 1. So
-  promote also accepts the **clean-marker proof** the `Open` path uses (below): when the
-  generation check fails but a `.cleanshutdown` marker is present and the replica has not
-  advanced past it, no writer wrote since our clean close/yield, so the local file still
-  equals the replica — resume in place instead of re-downloading what we just synced. This
-  is what lets a cleanly *yielded* instance re-promote in place with no interim writer. A
-  generation gap with no marker, an advanced replica, or an unreadable replica restores.
+  The local file resumes *in place* when the tenure proof holds. When it fails, promote
+  also accepts the **clean-marker proof** the `Open` path uses (below): when a
+  `.cleanshutdown` marker is present and the replica has not advanced past it, no writer
+  wrote since our clean close/yield, so the local file still equals the replica — resume in
+  place instead of re-downloading what we just synced. This is what lets a cleanly
+  *yielded* instance re-promote in place with no interim writer, after its release deleted
+  the lock. A failed tenure proof with no marker, an advanced replica, or an unreadable
+  replica restores.
 
 - **Via `Open`'s direct acquire** — the lease had *already expired* by reopen, so the
-  instance re-acquires it straight away in `Open`, bypassing the loop. Here the generation
-  is ambiguous, because a clean release resets it to 1 (#8), so a clean self-restart and a
-  successor's clean handoff look identical by generation alone. Two signals prove a resume
-  safe, both erring toward restore: **self-succession** (generation exactly one past the
-  recorded one — the lock survived our tenure; recovers an unshipped tail, immune to the
-  local file's L0-lags-WAL skew), and **clean restart** (a clean `Close` writes
-  `<LocalPath>.cleanshutdown` with the replica position it synced to; if that marker is
-  present and the replica has not advanced past it, no other writer wrote since, so the
-  local file still equals the replica — resume for free, no re-download). A generation
-  gap, an advanced replica, a missing/garbage marker, or an unreadable replica restores.
+  instance re-acquires it straight away in `Open`, bypassing the loop. The same two signals
+  prove a resume safe, both erring toward restore: the **tenure proof** (recovers an
+  unshipped tail, and is immune to the local file's L0-lags-WAL skew), and **clean restart**
+  (a clean `Close` writes `<LocalPath>.cleanshutdown` with the replica position it synced
+  to; if that marker is present and the replica has not advanced past it, no other writer
+  wrote since, so the local file still equals the replica — resume for free, no
+  re-download). A failed tenure proof with an advanced replica, a missing/garbage marker, or
+  an unreadable replica restores.
 
-**A local file with no recorded lease generation** is not a returning writer, but it can
+**The local file is durable before its tenure is recorded.** Every writer entry syncs the
+directory before it writes the tenure sidecar, also an entry that resumed in place. When
+the sync fails, the entry removes the sidecar and records none. Without this, a power loss
+could keep the new sidecar and bring back an old file, such as the file before a restore,
+and the next acquire would resume it. An entry that resumed needs the sync too: an earlier
+entry may have restored the file with a failed sync, and a clean marker may then have let
+this entry resume. Windows cannot sync a directory. There an entry that restored records no
+tenure, so a crash of that writer restores and loses its unsynced tail. An entry that
+resumed still records its tenure on Windows. So on Windows one sequence stays open: a
+restore, a yield, a promotion by the clean marker, and then a power loss that brings back
+the file before the restore.
+
+**A local file with no tenure sidecar** is not a returning writer, but it can
 still lack transactions of the replica: a follower's kept copy, a file that `Open` just
 restored while a peer wrote, or a file from outside. It must prove that it is current
 before it leads at `Open`, by the position sidecar of #6:
@@ -243,8 +277,9 @@ before it leads at `Open`, by the position sidecar of #6:
 
 **A published refresh ends the former tenure.** After the copy to the temporary file
 succeeds, and before the local file is replaced, the refresh removes `.leasegen`, the
-clean marker and the litestream state. They describe the replaced file: a `.leasegen`
-left beside it would let the generation proof resume a kept copy after a peer wrote.
+clean marker and the litestream state. They describe the replaced file: a tenure sidecar
+left beside it would still mark the kept copy as a former leader, and so bypass the proof
+of a kept copy below.
 From then on the file is a kept copy, and the rule above guards it. A copy that fails
 leaves them untouched, so a crashed former leader keeps the proof of its unshipped tail.
 
@@ -303,7 +338,21 @@ kept local tail ship.
 *Enforced by:* `TestPromoteSelfSuccessionKeepsLocalTail`, `TestPromoteTakeoverRestores`,
 `TestPromoteMissingGenerationRestores`, `TestPromoteNeedsRestoreDecision`,
 `TestOpenDirectCleanRestartResumes`, `TestOpenDirectCrashSelfSuccessionResumesTail`,
-`TestOpenDirectTakeoverRestores`, `TestOpenDirectAmbiguousSignalRestores`. The restore
+`TestOpenDirectTakeoverRestores`, `TestOpenDirectAmbiguousSignalRestores`. The tenure
+proof — the lock owner of each acquire: `TestLockOwnerChangesAtEachAcquire`,
+`TestRenewKeepsLockOwner`, `TestLockOwnerOfEncryptedInstanceIsOpaque`; the report of the
+replaced owner: `TestTenureClientReportsReplacedOwner`, `TestTenureClientReportsNothing`,
+`TestTenureClientPassesThrough`, `TestFakeLeaserReportsReplacedOwner`; the sequences that
+a generation cannot tell apart, at both entries:
+`TestOpenDirectCleanReleaseBetweenTenuresRestores`,
+`TestPromoteCleanReleaseBetweenTenuresRestores`,
+`TestOpenDirectPeerCrashAfterCleanCloseRestores`,
+`TestPromotePeerCrashAfterCleanCloseRestores`,
+`TestOpenDirectAcquireWithoutLeadingRestores` and
+`TestPromoteAcquireWithoutLeadingRestores`; the cases that fail the proof:
+`TestLegacyTenureSidecarNeverProves` and `TestLeaserWithoutReportRestores`; the record:
+`TestWriterEntryRecordsLockOwner` and `TestRestoredEntryWithoutDirSyncRecordsNoTenure`
+(the directory sync before the record, for an entry that restored and one that resumed). The restore
 paths' position-clearing (a stale L0 ahead of the restored replica must not survive to
 ship the discarded lineage) is pinned by `TestOpenDirectTakeoverClearsStaleLitestreamState`
 and `TestPromoteTakeoverClearsStaleLitestreamState`. Full
@@ -311,7 +360,10 @@ fidelity, across real process boundaries: `TestCrashRestartResumedTenureSurvives
 (SIGKILL with a dirty WAL, same-path restart, the resumed tail and the successor's
 cleanly-closed tenure both survive a fresh restore) and, over a real lease and MinIO
 under the `integration` tag, `TestCrashReacquireResumedTenureSurvivesRestoreS3` (also
-asserts the reacquire resumes via self-succession). The connection pragma itself is
+asserts the reacquire resumes via self-succession) and
+`TestCrashThenCleanReleaseByPeerRestoresS3` (the first writer, killed, returns one
+generation above its own after a clean release and a crash of two peers, and restores
+their rows). The connection pragma itself is
 pinned by `TestBuildDSN`. The `LastPromoteOutcome()` accessor rides on the four
 restore-vs-resume tests above (each asserts the reported outcome next to its restore
 count) and is additionally pinned by `TestOpenFreshFirstWriterReportsRestored` (a
@@ -327,7 +379,7 @@ and `TestYieldPeerWroteRepromoteRestores` (see #10). A file with no lease genera
 for a restore, that a new instance reads the rows of both writers. The end of the former
 tenure — `TestFollowerRefreshClearsFormerTenureState`,
 `TestOpenDirectRefreshedFormerLeaderRestores` (the next generation is one above the
-recorded one, and the writer still restores) and `TestFailedCopyKeepsFormerTenureState`.
+one of the former tenure, and the writer still restores) and `TestFailedCopyKeepsFormerTenureState`.
 Over real S3: `TestKeptCopiesAlternateS3`.
 
 ## 10. `YieldLease` is a clean handoff, never a data hazard
@@ -359,7 +411,16 @@ is atomic:
 - **A restarted yielded instance resumes for free.** The yield writes the same
   `.cleanshutdown` marker a clean `Close` does (at the synced replica position), so a
   yielded instance that is later *restarted* resumes in place through the unchanged
-  Open-direct clean-restart path (#9) rather than re-downloading the database.
+  Open-direct clean-restart path (#9) rather than re-downloading the database. The one
+  exception is a probe that outlives the lease (below): then the yield writes no marker,
+  and the restart restores unless the tenure proof holds.
+- **A clean marker is written only under a live lease.** The yield and `Close` probe the
+  replica position for the marker after the final sync. Each writes the marker only when,
+  after the probe returns, the lease is still before its safe renewal deadline
+  (`ExpiresAt − LeaseTTL/6`). A probe that outlives the lease can return the position of a
+  successor that wrote in the meantime, and a marker at that position would prove a file
+  without those writes. A skipped marker is logged, and the next writer entry restores
+  unless the tenure proof holds.
 
 `Config.OnDemandPromotion` makes passivity the steady state so a yield is not self-defeating:
 a follower promotes only via explicit `TryPromote` (the consumer's write path), so a yielded
@@ -367,12 +428,15 @@ holder is not immediately re-grabbed by its own background loop. `Open`'s direct
 deliberately unchanged (bootstrap — first-writer schema creation — and expired-crash
 re-entry keep working, at the cost of one harmless acquire-then-idle-yield per boot when the
 lock happens to be free). **Passivity never parks an unshipped tail:** an instance that may
-hold one — a follower `Open` that finds `.leasegen` present with no clean marker (a crashed
+hold one — a follower `Open` that finds a tenure sidecar with no clean marker (a crashed
 ex-leader whose lock had not yet expired), or one that just `demote`d (its cancelled-context
 stop may have dropped a tail) — enters *eager recovery* and keeps background-promoting until
 the next writer entry settles the tail (self-succession ships it, or the restore proof
-discards it). A cleanly yielded instance carries both the marker and `.leasegen`, so it is
-correctly passive: the marker is written only after the tail is fully shipped.
+discards it). A cleanly yielded instance carries both the marker and the tenure sidecar, so it is
+correctly passive: the marker is written only after the tail is fully shipped. A completed
+yield whose marker was skipped also stays passive, because its tail shipped too. After a
+restart without the marker it enters eager recovery, and its next writer entry restores
+unless the tenure proof holds.
 
 *Enforced by:* `TestYieldReleasesOnlyAfterReplicaCaughtUp`,
 `TestWriteRacingYieldEitherFencedOrShipped`, `TestYieldAbortsOnSyncFailureStaysLeader`,
@@ -380,7 +444,10 @@ correctly passive: the marker is written only after the tail is fully shipped.
 `TestYieldNotLeader`, `TestDoubleYield`, `TestYieldThenImmediateAcquireByPeer`,
 `TestYieldedRepromotesInPlace`, `TestYieldPeerWroteRepromoteRestores`,
 `TestOnDemandFollowerNeverBackgroundPromotes`, and the regression guard
-`TestCrashedLeaderStaysEagerUnderOnDemand`. The chaos soak
+`TestCrashedLeaderStaysEagerUnderOnDemand`. The clean marker under a live lease —
+`TestYieldLateProbeWritesNoCleanMarker`, `TestCloseLateProbeWritesNoCleanMarker` and
+`TestYieldLateProbeThenPeerWriteRestores` (a peer writes while the probe of the yield
+outlives the lease, and the next acquire restores its row). The chaos soak
 (`TestChaosSingleWriterDurability`) additionally injects random yields between write bursts,
 so its single-writer, no-reader-regression, and every-acked-row-survives assertions all hold
 across yields. Over a real lease and MinIO under the `integration` tag:
@@ -428,7 +495,8 @@ Encryption is opt-in and inert when unconfigured: with no key, no wrapper is ins
 at all and the bytes on the wire are what they were before the feature existed. What it
 does **not** hide is stated plainly in the README (object names, sizes, timestamps,
 `lock.json`, local files); the only lock-file change is that an encrypted instance with
-no explicit `Owner` publishes an opaque random id instead of a hostname. Key rotation is
+no explicit `Owner` publishes an opaque random id instead of a hostname, as the base of
+its lock owner (#9). Key rotation is
 deliberately out of scope — the per-object salt means in-place rotation would be a full
 replica rewrite.
 

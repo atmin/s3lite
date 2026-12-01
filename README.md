@@ -144,6 +144,14 @@ The holder renews at `LeaseTTL/3` (default TTL 30s); a holder that cannot renew
 so two writers never overlap. `Close` releases the lease so a successor takes over
 at once instead of waiting out the TTL.
 
+`lock.json` records the owner of the lease as `<Config.Owner>#<tenure id>`. The tenure
+id is 16 random bytes in hex, new at each acquire, and kept by every renewal of that
+acquire. An empty `Config.Owner` uses `<hostname>:<pid>`, or an opaque random id with
+an encryption key. So an operator who reads `lock.json`, and a caller who reads
+`LeaseExistsError.Owner`, sees the longer owner. A returning writer compares lock
+owners to prove that no other instance acquired the lease since its own tenure
+(INVARIANTS.md #9).
+
 A follower normally promotes only when the background loop next polls (every
 `LeaseTTL/3`). To skip that wait, a consumer can call `TryPromote` on the write
 path so a request that arrives during a handoff blocks for the restore and then
@@ -331,8 +339,9 @@ WAL frame, including anything compaction rewrites.
   application data, and it is the one object an operator inspects by hand. What it
   leaks is those three fields. Because litestream's default owner is derived from the
   hostname, s3lite defaults `Owner` to an **opaque random per-instance id** when a key
-  is set, so an encrypted instance does not publish machine names. Set `Config.Owner`
-  explicitly to override; unencrypted consumers keep the diagnostic hostname.
+  is set, so an encrypted instance does not publish machine names. The owner field is
+  that id, `#` and the tenure id of the acquire. Set `Config.Owner` explicitly to
+  override; unencrypted consumers keep the diagnostic hostname.
 - **Local state** — `LocalPath`, the `.<name>-litestream/` position directory, staging
   temp files — is out of scope. That rests on your host's disk encryption.
 
@@ -470,12 +479,17 @@ one part that reads the environment directly: its S3 flags fall back to
   unleased one: it resumes its local file in place and keeps the writes it committed
   after its last sync, instead of restoring the replica over them. It restores (accepting
   that sub-second window as lost) only when another instance acquired the lease in
-  between — a genuine takeover its local file may have forked from. So the loss window is
+  between — a genuine takeover its local file may have forked from. It proves that no
+  other instance did by the owner of the lock that its acquire replaced, not by the lease
+  generation, which a clean release resets. So the loss window is
   at risk only on real machine loss or a true failover, not on a plain process restart.
   This holds however the writer re-enters: whether its lease was **still held** at reopen
   (it comes back as a follower and promotes) or had **already expired** (it re-acquires
   the lease directly at `Open`). A plain clean restart likewise resumes in place with no
-  full re-download. See INVARIANTS.md #9.
+  full re-download. One exception: a writer entry records its tenure only after a
+  directory sync, so after a failed sync — and on Windows after every entry that
+  restored — the next crash of that writer restores and loses its unsynced tail. See
+  INVARIANTS.md #9.
 - Client-side encryption (`Config.EncryptionKey`) covers the replica objects only, and
   is a single-key primitive — no rotation. Object names, sizes and timestamps stay
   visible, `lock.json` stays plaintext, and local files rest on host disk encryption.

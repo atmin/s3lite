@@ -874,7 +874,8 @@ func (db *DB) YieldLease(ctx context.Context) error {
 // external systems: after a clean handoff a consumer sees the sequence go 1 → 2 → 1,
 // which is exactly when a stale-writer fence would need it to keep increasing. What
 // it is good for: telling apart two promotions within one instance's lifetime, and
-// logging/diagnostics.
+// logging/diagnostics. No restore decision of s3lite reads it: a returning writer proves
+// its tenure by lock owners (see INVARIANTS.md #9).
 //
 // A durable fencing token would require persisting an epoch next to the replica data
 // (outside lock.json, which litestream's s3.Leaser owns); that is intentionally not
