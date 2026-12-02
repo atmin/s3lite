@@ -7987,3 +7987,114 @@ func TestCloseDuringBlockedAcquire(t *testing.T) {
 	}()
 	promoteAndClose(t, db, lock, context.WithValue(context.Background(), blockAcquireKey{}, true), entered, baseline)
 }
+
+// The tests below pin that the public handle accepts a write only while the instance is
+// the leader. A writer entry turns the handle writable only in its publication.
+
+// writeLoop writes through the public handle of an instance in a loop, until stop.
+type writeLoop struct {
+	stopC    chan struct{}
+	done     chan struct{}
+	attempts atomic.Int64 // every write that the loop tried
+	accepted atomic.Int64 // the writes that the handle accepted
+}
+
+// startWriteLoop starts a loop that inserts rows into items through db.DB.
+func startWriteLoop(db *DB) *writeLoop {
+	w := &writeLoop{stopC: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(w.done)
+		for {
+			select {
+			case <-w.stopC:
+				return
+			default:
+			}
+			w.attempts.Add(1)
+			if _, err := db.ExecContext(context.Background(), `INSERT INTO items (name) VALUES ('loop')`); err == nil {
+				w.accepted.Add(1)
+			}
+		}
+	}()
+	return w
+}
+
+// waitForWrites waits until the loop has tried n more writes. It runs in a migration of
+// a writer entry, which holds db.mu. So a timeout reports an error and returns, and the
+// entry can release db.mu, instead of stopping the goroutine with db.mu held.
+func (w *writeLoop) waitForWrites(t *testing.T, n int64) {
+	t.Helper()
+	start := w.attempts.Load()
+	deadline := time.Now().Add(2 * time.Second)
+	for w.attempts.Load() < start+n {
+		if !time.Now().Before(deadline) {
+			t.Errorf("the loop tried %d writes during the entry, want %d", w.attempts.Load()-start, n)
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// stop ends the loop and returns the number of writes that the handle accepted.
+func (w *writeLoop) stop() int64 {
+	close(w.stopC)
+	<-w.done
+	return w.accepted.Load()
+}
+
+func TestPromoteAcceptsNoWriteWhileRenewalsBlock(t *testing.T) {
+	t.Skip("fails until the handle turns writable last")
+	// Every renewal of a promotion blocks, so the entry fails at its safe renewal
+	// deadline. A write through the public handle fails at every moment of the promotion,
+	// and the handle is read-only after the entry failed.
+	lock := &fakeLock{}
+	leaser := installEntryLeaser(t, lock, nil)
+	var writes *writeLoop
+	// The migration runs inside the entry: it waits until the loop has tried writes there.
+	installMigrationHook(t, func() { writes.waitForWrites(t, 20) })
+	db := openEntryFollower(t, newFilledReplica(t), hookMigration)
+	leaser.Load().renewBlocks.Store(true) // the leaser of db; the replica is filled
+	writes = startWriteLoop(db)
+
+	ok, err := db.TryPromote(context.Background())
+	accepted := writes.stop()
+	if ok || !errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("TryPromote = (%v, %v), want false and an error that wraps ErrLeaseNotHeld", ok, err)
+	}
+	if accepted != 0 {
+		t.Fatalf("the public handle accepted %d of %d writes during a promotion that failed", accepted, writes.attempts.Load())
+	}
+	if db.IsLeader() {
+		t.Fatal("IsLeader is true after the failed promotion")
+	}
+	if _, err := db.ExecContext(context.Background(), `INSERT INTO items (name) VALUES ('after')`); err == nil {
+		t.Fatal("the handle accepts writes after the failed promotion")
+	}
+}
+
+func TestPromoteAcceptsNoWriteWhenMigrationFails(t *testing.T) {
+	t.Skip("fails until the handle turns writable last")
+	// A migration of a promotion fails, so the entry fails. A write through the public
+	// handle fails at every moment of the promotion.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	var writes *writeLoop
+	installMigrationHook(t, func() { writes.waitForWrites(t, 20) })
+	db := openEntryFollower(t, newFilledReplica(t), hookMigration, `THIS IS NOT VALID SQL`)
+	writes = startWriteLoop(db)
+
+	ok, err := db.TryPromote(context.Background())
+	accepted := writes.stop()
+	if ok || err == nil || !strings.Contains(err.Error(), "migration 2") {
+		t.Fatalf("TryPromote = (%v, %v), want false and the error of the migration", ok, err)
+	}
+	if accepted != 0 {
+		t.Fatalf("the public handle accepted %d of %d writes during a promotion that failed", accepted, writes.attempts.Load())
+	}
+	if db.IsLeader() {
+		t.Fatal("IsLeader is true after the failed promotion")
+	}
+	if _, err := db.ExecContext(context.Background(), `INSERT INTO items (name) VALUES ('after')`); err == nil {
+		t.Fatal("the handle accepts writes after the failed promotion")
+	}
+}
