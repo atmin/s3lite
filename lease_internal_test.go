@@ -8641,3 +8641,62 @@ func TestUnleasedWriterMigrates(t *testing.T) {
 		})
 	}
 }
+
+func TestDemoteFencesBeforeItClearsLeadership(t *testing.T) {
+	// A demotion waits just after its fence. A write that starts through the pool fails
+	// there, while IsLeader is still true: the handle is fenced before the leadership is
+	// cleared and before replication stops. After the demotion, IsLeader is false, and
+	// the write still fails.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	db, err := Open(ctx, Config{
+		LocalPath: filepath.Join(t.TempDir(), "node.sqlite3"), BackupTo: "file://" + t.TempDir(),
+		Role: RoleWriter, Owner: "node", LeaseTTL: 300 * time.Millisecond, Migrations: []string{itemsSchema},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES ('leader')`); err != nil {
+		t.Fatalf("the leader rejects a write: %v", err)
+	}
+
+	reached, release := make(chan struct{}), make(chan struct{})
+	prev := demoteFenceHook
+	demoteFenceHook = func() {
+		close(reached)
+		<-release
+	}
+	t.Cleanup(func() { demoteFenceHook = prev })
+	demoted := make(chan struct{})
+	db.OnDemote(func(error) { close(demoted) })
+	lock.steal("thief", time.Minute) // the next renewal of the lease loop fails
+
+	select {
+	case <-reached:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("the writer did not demote")
+	}
+	leader := db.IsLeader()
+	_, writeErr := db.ExecContext(ctx, `INSERT INTO items (name) VALUES ('fenced')`)
+	close(release)
+	if !leader {
+		t.Error("IsLeader is false just after the fence: the leadership was cleared before the fence")
+	}
+	if writeErr == nil {
+		t.Error("the pool accepted a write just after the fence")
+	}
+	select {
+	case <-demoted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the demotion did not end after the barrier")
+	}
+	if db.IsLeader() {
+		t.Fatal("IsLeader is true after the demotion")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES ('after')`); err == nil {
+		t.Fatal("the pool accepted a write after the demotion")
+	}
+}

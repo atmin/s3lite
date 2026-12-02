@@ -586,15 +586,35 @@ func (k *leaseKeeper) handoff() (*litestream.Lease, error) {
 	}
 }
 
-// demote steps down from leader: it stops replicating immediately (without a
-// final network sync, to guarantee fencing) and fires OnDemote. The loop then
-// continues as a follower and may re-acquire the lease later.
+// demoteFenceHook runs in demote just after the fence, without db.mu. It is nil in
+// production; a test sets it to stop a demotion there.
+var demoteFenceHook func()
+
+// demote steps down from leader: it fences the handle first, then clears the
+// leadership, stops replicating immediately (without a final network sync, to guarantee
+// fencing) and fires OnDemote. The loop then continues as a follower and may re-acquire
+// the lease later.
+//
+// demote runs on the lease loop goroutine, which alone ends the leadership of a leader:
+// a yield runs on it too, and Close waits for it to exit. So the leadership cannot change
+// between the check below and the critical section after the fence.
 func (db *DB) demote(cause error) {
 	db.mu.Lock()
-	if !db.isLeader {
-		db.mu.Unlock()
+	leader := db.isLeader
+	db.mu.Unlock()
+	if !leader {
 		return
 	}
+
+	// Fence the handle read-only first, so the instance accepts no write after it stops
+	// being the leader. The stable *sql.DB is untouched; in-flight connections are
+	// rejected on next use and re-dialed query_only.
+	db.connector.setMode(true)
+	if demoteFenceHook != nil {
+		demoteFenceHook()
+	}
+
+	db.mu.Lock()
 	db.isLeader = false
 	db.lease = nil
 	// A demote's cancelled-context stop drops any writes since the last periodic sync, so
@@ -610,11 +630,6 @@ func (db *DB) demote(cause error) {
 	// The writer connection closes only after replication has stopped.
 	_ = db.closeWriterLocked()
 	db.mu.Unlock()
-
-	// Fence the handle read-only so the demoted instance cannot keep writing to a
-	// lease it no longer holds. The stable *sql.DB is untouched; in-flight
-	// connections are rejected on next use and re-dialed query_only.
-	db.connector.setMode(true)
 
 	// Reset promotion backoff: a fresh demotion should attempt re-promotion promptly,
 	// not inherit skip ticks from an earlier failure streak. demote runs on the loop
