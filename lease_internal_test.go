@@ -1508,14 +1508,8 @@ func TestBlockingRenewDemotesBeforeExpiry(t *testing.T) {
 	fl := db.leaser.(*fakeLeaser)
 	demotedAt := make(chan time.Time, 1)
 	// Register the callback before the renewals block, so that no demotion can
-	// happen without it. The callback runs after the demotion fenced the handle, and
-	// before the lease loop goes on as a follower. It holds the lock for a minute, so
-	// that the loop cannot acquire the lock when the lease expires, and cannot promote
-	// and make the handle writable again before the last assertion of this test.
-	db.OnDemote(func(error) {
-		lock.hold(time.Minute)
-		demotedAt <- time.Now()
-	})
+	// happen without it.
+	db.OnDemote(func(error) { demotedAt <- time.Now() })
 
 	// Block every renew from the first tick on (the first tick is TTL/3 ≈ 200ms
 	// away, so setting this now beats it). The held lease never advances after that,
