@@ -531,8 +531,25 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 					posOK = true
 				}
 			}
-			if err := restoreDB(ctx, cfg.replica(), restoreFrom, cfg.LocalPath, db.logger, cfg.OnRestoreProgress); err != nil {
+			// The restore goes to a sibling temp path that is renamed into place only after
+			// the download, as at every other restore. A leftover temp from a crashed prior
+			// restore must not be mistaken for a fresh one, so it is cleared first.
+			tmp := cfg.LocalPath + ".restoring"
+			if err := removeLocalDBFiles(tmp); err != nil {
+				return nil, fmt.Errorf("s3lite: restore: clear stale temp: %w", err)
+			}
+			if err := restoreDB(ctx, cfg.replica(), restoreFrom, tmp, db.logger, cfg.OnRestoreProgress); err != nil {
 				return nil, err
+			}
+			// An empty replica writes no temp, and precreateWAL below creates the database.
+			restored, err := fileExists(tmp)
+			if err != nil {
+				return nil, fmt.Errorf("s3lite: restore: stat temp: %w", err)
+			}
+			if restored {
+				if err := os.Rename(tmp, cfg.LocalPath); err != nil {
+					return nil, fmt.Errorf("s3lite: restore: rename temp into place: %w", err)
+				}
 			}
 			if posOK {
 				if err := writeCleanShutdown(db.replicaPosPath(), pos); err != nil {

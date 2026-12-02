@@ -3,6 +3,7 @@ package s3lite
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -2689,15 +2690,6 @@ func TestFollowerRefreshStaleTempFailureKeepsServing(t *testing.T) {
 	}
 
 	localPath := filepath.Join(t.TempDir(), "follower.sqlite3")
-	// Occupy the temp path with a non-empty directory before the follower opens.
-	tmp := localPath + ".restoring"
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "obstruction"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
 	db2, err := Open(ctx, Config{
 		LocalPath:               localPath,
 		BackupTo:                "file://" + replicaDir,
@@ -2711,6 +2703,16 @@ func TestFollowerRefreshStaleTempFailureKeepsServing(t *testing.T) {
 	}
 	defer db2.Close()
 	cached := db2.DB
+
+	// Occupy the temp path with a non-empty directory after the follower opened. The
+	// first restore of Open uses the same temp path, and clears it.
+	tmp := localPath + ".restoring"
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "obstruction"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	// Advance the replica so every tick attempts (and fails) a rebuild.
 	if _, err := db1.ExecContext(ctx, `INSERT INTO items (name) VALUES ('v2')`); err != nil {
@@ -5855,6 +5857,269 @@ func TestOpenRestoreThenPeerWriteRestoresAgain(t *testing.T) {
 		t.Fatalf("after the second restore the writer reads %s, want p1,p2", got)
 	}
 	finishNode(t, db, replicaDir, "p1", "p2")
+}
+
+// --- A restore at Open keeps the local file until its download has finished (#6) --------
+
+// readLocalNames opens localPath read-only with a connection outside s3lite and returns
+// the names in items, in id order, joined by commas.
+func readLocalNames(localPath string) (string, error) {
+	db, err := sql.Open("sqlite", "file:"+localPath+"?mode=ro")
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	var names sql.NullString
+	if err := db.QueryRow(`SELECT group_concat(name) FROM (SELECT name FROM items ORDER BY id)`).Scan(&names); err != nil {
+		return "", err
+	}
+	return names.String, nil
+}
+
+// localState returns the files and directories beside localPath, which a test keeps
+// alone in its directory. Each file maps to the sha256 of its content, and each directory
+// to "dir". The fresh file of a replace, <LocalPath>.restoring, is left out. The -shm
+// file maps to "present", because a reader writes it.
+func localState(t *testing.T, localPath string) map[string]string {
+	t.Helper()
+	dir := filepath.Dir(localPath)
+	fresh := filepath.Base(localPath) + ".restoring"
+	state := map[string]string{}
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		switch {
+		case rel == ".":
+			return nil
+		case strings.HasPrefix(rel, fresh):
+			return nil
+		case d.IsDir():
+			state[rel] = "dir"
+		case strings.HasSuffix(rel, "-shm"):
+			state[rel] = "present"
+		default:
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			state[rel] = fmt.Sprintf("%x", sha256.Sum256(data))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read the local state: %v", err)
+	}
+	return state
+}
+
+// assertLocalState checks that the files beside localPath equal want, by localState.
+func assertLocalState(t *testing.T, localPath string, want map[string]string) {
+	t.Helper()
+	got := localState(t, localPath)
+	for name, w := range want {
+		if g, ok := got[name]; !ok {
+			t.Errorf("%s is gone, want it unchanged", name)
+		} else if g != w {
+			t.Errorf("%s changed", name)
+		}
+	}
+	for name := range got {
+		if _, ok := want[name]; !ok {
+			t.Errorf("%s is new, want no new file", name)
+		}
+	}
+}
+
+// crashAfterTakeover leaves a crashed former leader at localPath. Its file holds v1 to
+// v5, with a tenure sidecar and litestream state. The replica holds v1 to v3 and the row
+// successor-4 of a successor that released the lease. So the next Open of localPath that
+// takes the lease restores over the file.
+func crashAfterTakeover(t *testing.T, lock *fakeLock, localPath, replicaDir string) {
+	t.Helper()
+	ctx := context.Background()
+	w := openFormerLeader(t, localPath, replicaDir, "v1", "v2", "v3")
+	if err := w.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"v4", "v5"} {
+		if _, err := w.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	simulateCrash(t, w)
+	lock.expire()
+	writeAsPeer(t, replicaDir, "successor-4")
+	if got, err := readLocalNames(localPath); err != nil || got != "v1,v2,v3,v4,v5" {
+		t.Fatalf("test setup: the local file reads (%q, %v), want v1 to v5", got, err)
+	}
+}
+
+func TestOpenRestoreKeepsLiveFileUntilRestored(t *testing.T) {
+	// A file with no proof takes the lease at Open over a filled replica, so Open restores
+	// over it. The live file keeps its row until the download has finished: when the
+	// restore starts, and at every progress sample of the download.
+	installFakeLeaser(t, &fakeLock{})
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+	writeAsPeer(t, replicaDir, "p1")
+	writeUnprovenFile(t, localPath, "local")
+
+	var mu sync.Mutex
+	var checks int
+	var failures []string
+	check := func(when string) {
+		got, err := readLocalNames(localPath)
+		mu.Lock()
+		defer mu.Unlock()
+		checks++
+		if err != nil || got != "local" {
+			failures = append(failures, fmt.Sprintf("%s: the live file reads (%q, %v), want local", when, got, err))
+		}
+	}
+	prev := restoreDBFunc
+	restoreDBFunc = func(ctx context.Context, cfg replicaConfig, url, dest string, logger *slog.Logger, onProgress func(applied, total int64)) error {
+		check("when the restore starts")
+		return prev(ctx, cfg, url, dest, logger, onProgress)
+	}
+	t.Cleanup(func() { restoreDBFunc = prev })
+
+	db := openNodeWriter(t, localPath, replicaDir, Config{
+		OnRestoreProgress: func(applied, total int64) {
+			check(fmt.Sprintf("at the progress sample %d of %d", applied, total))
+		},
+	})
+	mu.Lock()
+	if checks < 2 {
+		t.Errorf("the live file was checked %d times, want at the start and at a progress sample", checks)
+	}
+	for _, f := range failures {
+		t.Error(f)
+	}
+	mu.Unlock()
+	if got := strings.Join(itemNames(t, db), ","); got != "p1" {
+		t.Fatalf("after the restore the writer reads %s, want p1", got)
+	}
+	finishNode(t, db, replicaDir, "p1")
+}
+
+func TestOpenRestoreFailureKeepsLiveFile(t *testing.T) {
+	// A crashed former leader takes the lease at Open after a takeover, so Open restores
+	// over its file. A restore that fails, or that the caller cancels during the
+	// download, fails Open and leaves the live file and every sidecar unchanged. That
+	// holds also when the cancelled download still finishes and returns no error. real
+	// runs the real restore with the context that it gets.
+	cases := []struct {
+		name    string
+		restore func(ctx context.Context, cancel context.CancelFunc, real func(context.Context) error) error
+	}{
+		{
+			name: "the restore fails",
+			restore: func(context.Context, context.CancelFunc, func(context.Context) error) error {
+				return errors.New("restore boom")
+			},
+		},
+		{
+			name: "the restore is cancelled during the download",
+			restore: func(ctx context.Context, cancel context.CancelFunc, _ func(context.Context) error) error {
+				cancel()
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		},
+		{
+			name: "the restore is cancelled and still finishes the download",
+			restore: func(ctx context.Context, cancel context.CancelFunc, real func(context.Context) error) error {
+				cancel()
+				return real(context.WithoutCancel(ctx))
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lock := &fakeLock{}
+			installFakeLeaser(t, lock)
+			replicaDir := "file://" + t.TempDir()
+			localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+			crashAfterTakeover(t, lock, localPath, replicaDir)
+			before := localState(t, localPath)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			prev := restoreDBFunc
+			restoreDBFunc = func(ctx context.Context, cfg replicaConfig, url, dest string, logger *slog.Logger, onProgress func(applied, total int64)) error {
+				return tc.restore(ctx, cancel, func(ctx context.Context) error {
+					return prev(ctx, cfg, url, dest, logger, onProgress)
+				})
+			}
+			t.Cleanup(func() { restoreDBFunc = prev })
+
+			db, err := Open(ctx, Config{
+				LocalPath: localPath, BackupTo: replicaDir, Role: RoleAuto,
+				Owner: "node", LeaseTTL: time.Minute,
+			})
+			if err == nil {
+				_ = db.Close()
+				t.Fatal("Open succeeded, want the error of the restore")
+			}
+			assertLocalState(t, localPath, before)
+			if got, err := readLocalNames(localPath); err != nil || got != "v1,v2,v3,v4,v5" {
+				t.Fatalf("after the failed restore the local file reads (%q, %v), want v1 to v5", got, err)
+			}
+		})
+	}
+}
+
+func TestOpenRestoreClearsALeftoverTemp(t *testing.T) {
+	// A crash during an earlier restore left the temporary file of a replace. Open clears
+	// it and restores, both at the first restore of a missing file and at a restore over
+	// a local file.
+	cases := []struct {
+		name      string
+		localFile bool
+	}{
+		{name: "the first restore"},
+		{name: "a restore over a local file", localFile: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			installFakeLeaser(t, &fakeLock{})
+			replicaDir := "file://" + t.TempDir()
+			localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+			writeAsPeer(t, replicaDir, "p1")
+			if tc.localFile {
+				writeUnprovenFile(t, localPath, "local")
+			}
+			for _, p := range []string{localPath + ".restoring", localPath + ".restoring-wal"} {
+				if err := os.WriteFile(p, []byte("a partial restore"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			restoreN := installRestoreCounter(t)
+			db := openNodeWriter(t, localPath, replicaDir, Config{})
+			wantRestores := int64(0) // the first restore calls restoreDB itself
+			if tc.localFile {
+				wantRestores = 1
+			}
+			if n := restoreN.Load(); n != wantRestores {
+				t.Fatalf("restoreDBFunc was called %d times, want %d", n, wantRestores)
+			}
+			if got := strings.Join(itemNames(t, db), ","); got != "p1" {
+				t.Fatalf("after the restore the writer reads %s, want p1", got)
+			}
+			for _, p := range []string{localPath + ".restoring", localPath + ".restoring-wal"} {
+				if _, err := os.Stat(p); !os.IsNotExist(err) {
+					t.Fatalf("the leftover %s survived the restore: stat error %v", filepath.Base(p), err)
+				}
+			}
+			finishNode(t, db, replicaDir, "p1")
+		})
+	}
 }
 
 // --- A published refresh ends the former tenure (#9) -------------------------------------

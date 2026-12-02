@@ -212,6 +212,12 @@ advance *fails* leaves the follower serving its current state: the advance runs 
 files, so a failure never destroys the live database. Promotion and `Open` remain full
 rebuilds by design.
 
+Every restore that replaces the live file downloads into the temporary file
+`<LocalPath>.restoring`, and replaces the live file only after the download has finished.
+So a restore at `Open` that fails or is cancelled during the download leaves the live file
+unchanged, as a failed promotion does. Each such restore first clears a temporary file
+that an earlier crash left.
+
 The same refresh is available **synchronously**: `(*DB).Refresh` publishes the replica's
 latest state now and reports whether anything advanced, so a consumer can force freshness
 immediately before a read rather than only on the interval (which it does not need set).
@@ -265,7 +271,10 @@ and no local write followed. An absent or unreadable sidecar proves nothing.
 `TestPromoteRestoreFailureLeavesServingFollower`,
 `TestPromoteEmptyReplicaCancelledKeepsLocalFile` (a promotion against an empty replica
 builds the empty database beside the live file, so a promotion that is cancelled before
-that database replaces the live file keeps it). The synchronous entry point —
+that database replaces the live file keeps it). The restore at `Open` —
+`TestOpenRestoreKeepsLiveFileUntilRestored`, `TestOpenRestoreFailureKeepsLiveFile` (a
+restore that fails and one that is cancelled) and `TestOpenRestoreClearsALeftoverTemp` (at
+the first restore and at a restore over a local file). The synchronous entry point —
 `TestRefreshPullsOnDemand` (advance, no-op, read-only, `OnRefresh` exactly on advance,
 with no interval configured), `TestRefreshOnWriterIsNoOp`,
 `TestRefreshRacesPromotionAndLoop` (concurrent `Refresh` × `TryPromote` × interval tick

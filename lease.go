@@ -1517,12 +1517,37 @@ func (db *DB) openDirectNeedsRestore(ctx context.Context, lease *litestream.Leas
 
 // restoreLocalFromReplica replaces the local database with the replica's latest
 // committed state for the Open-direct fork guard. Unlike rebuildLocalFromReplica it runs
-// before the connector exists (during Open, prior to becomeLeaderLocked), so it restores
-// straight into LocalPath as a plain pre-connector file op rather than a swapFiles
-// rebuild. restoreDBFunc refuses an existing output path, so the stale local files are
-// cleared first; an empty replica (a fresh bucket) leaves a clean WAL database.
+// before the connector exists (during Open, prior to becomeLeaderLocked), so it is a
+// plain pre-connector file op rather than a swapFiles rebuild.
+//
+// It restores into a sibling temp path first, so a restore that fails or is cancelled
+// during the download leaves the local files untouched. Only then does it clear the
+// local files and rename the fresh copy into place. An empty replica (a fresh bucket)
+// writes no temp, so the local files are cleared and precreateWAL leaves a clean WAL
+// database.
 func (db *DB) restoreLocalFromReplica(ctx context.Context) error {
 	path := db.cfg.LocalPath
+	tmp := path + ".restoring"
+
+	// A leftover temp from a crashed prior restore must not be mistaken for a fresh
+	// restore, and restoreDBFunc refuses an existing output path, so clear it first.
+	if err := removeLocalDBFiles(tmp); err != nil {
+		return fmt.Errorf("s3lite: open restore: clear stale temp: %w", err)
+	}
+	if err := restoreDBFunc(ctx, db.cfg.replica(), db.cfg.BackupTo, tmp, db.logger, db.cfg.OnRestoreProgress); err != nil {
+		// Restore failed without touching the live files.
+		return fmt.Errorf("s3lite: open restore: %w", err)
+	}
+	// A restore that the caller cancelled during the download can still finish its
+	// buffered reads and return nil. The live files stay untouched then too.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("s3lite: open restore: %w", err)
+	}
+	restored, err := fileExists(tmp)
+	if err != nil {
+		return fmt.Errorf("s3lite: open restore: stat temp: %w", err)
+	}
+
 	if err := removeLocalDBFiles(path); err != nil {
 		return fmt.Errorf("s3lite: open restore: clear local files: %w", err)
 	}
@@ -1534,10 +1559,25 @@ func (db *DB) restoreLocalFromReplica(ctx context.Context) error {
 	if err := removeLitestreamMeta(path); err != nil {
 		return fmt.Errorf("s3lite: open restore: clear litestream state: %w", err)
 	}
-	if err := restoreDBFunc(ctx, db.cfg.replica(), db.cfg.BackupTo, path, db.logger, db.cfg.OnRestoreProgress); err != nil {
-		return fmt.Errorf("s3lite: open restore: %w", err)
+	if restored {
+		if err := os.Rename(tmp, path); err != nil {
+			return fmt.Errorf("s3lite: open restore: rename temp into place: %w", err)
+		}
 	}
 	return precreateWAL(ctx, path)
+}
+
+// fileExists reports whether path exists. A missing file is no error.
+func fileExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	switch {
+	case err == nil:
+		return true, nil
+	case os.IsNotExist(err):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // cleanShutdownPath is the sidecar a leader writes on a clean Close, recording the
