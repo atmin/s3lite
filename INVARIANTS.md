@@ -55,30 +55,55 @@ runs under a **keeper**:
 - Every step of the entry that takes a context takes the context of the keeper. A keeper
   that is not live cancels it. The two sidecar writes take no context.
 
-The entry has a fixed order. After the restore, it removes the position sidecar and
-records the tenure, because both writes sync a file and can block. Then it starts
-replication, and then it opens the writable handle and runs the migrations. After each
-step it checks the keeper. When the keeper is not live, the entry stops the replication
-that it started, with no final sync, and sets the handle read-only, as a demotion does.
-It then releases the newest lease: the result of the last renewal that succeeded. `Open`
-returns an error that wraps `s3lite.ErrLeaseNotHeld`, in every role. A promotion
-leaves a read-only follower and returns the same error. An entry that the caller or
-`Close` cancels returns the error of the context, or `ErrClosed`, instead.
+The entry has a fixed order:
+
+1. After the restore, it removes the position sidecar and records the tenure, because
+   both writes sync a file and can block.
+2. It starts replication.
+3. It opens the writer connection, runs the migrations on it, and pings it.
+4. It hands off and publishes, as below.
+
+Every step before the handoff that takes a context takes the context of the keeper. The
+renewals of the handoff take the context of the caller, bounded by the safe renewal
+deadline. No step follows the publication.
+
+**The writer connection** is one writable connection to `LocalPath` that s3lite keeps
+for itself while the instance writes. No caller sees it. It uses the DSN of a
+replicated writer, so it runs no autocheckpoint, and it holds no transaction open. The
+public pool takes no part in the entry, so a caller that holds every connection of the
+pool cannot block it.
+
+The writer connection closes only when the instance leaves the writer role, and only
+after replication has stopped: in a demotion, in a yield, and in `Close` after the final
+sync. SQLite runs a checkpoint at the last close of a file, and litestream can skip
+frames after a checkpoint that it did not start. So the file stays open while
+replication runs, even when the public pool closes every connection.
+
+**The public handle stays read-only during the entry.** After each step the entry checks
+the keeper. When the keeper is not live, or a step fails, the entry stops the replication
+that it started, with no final sync. Then it closes the writer connection. The handle
+was never writable, so a failed entry leaves no accepted write.
+
+The failed entry then releases the newest lease: the result of the last renewal that
+succeeded. After a lost lease, `Open` returns an error that wraps
+`s3lite.ErrLeaseNotHeld`, in every role. A promotion leaves a read-only follower and
+returns the same error. A step that fails for its own reason, such as a migration,
+returns its own error. An entry that the caller or `Close` cancels returns the error of
+the context, or `ErrClosed`, instead.
 
 **The handoff.** The entry stops the keeper and renews once more. A response can be
 slow, so the entry accepts a renewed lease only when its safe renewal deadline is more
 than `LeaseTTL/3` away, and renews again otherwise. When no such lease arrives before the
-deadline, the entry fails. Only then does it publish the lease and the leadership
-together. So the lease loop sees a leader only with a lease that outlives its first tick.
+deadline, the entry fails. Only then does it publish: one critical section of `db.mu`
+sets the lease and the leadership, and turns the public handle writable. Nothing that
+can block or fail comes after it. So the lease loop sees a leader only with a lease that
+outlives its first tick, and the handle accepts a write only for a leader (#3).
 `OnPromote` runs after the publication. `Close` cancels a running entry of a promotion,
 also one that still waits for its acquire, and waits for it to end.
 
-Four limits remain:
+Three limits remain:
 
 - A step that ignores its context delays the stop of replication until the step returns.
-- The handle turns writable before the entry ends: a promotion turns it writable when it
-  swaps the local file, before replication starts. A write that a caller makes then is
-  lost when the entry fails.
 - A process that stops for longer than `LeaseTTL` between a check of the keeper and its
   next action is not fenced. A leader has the same limit between two renewals.
 - Expiry judgments compare `ExpiresAt` (stamped from the holder's clock at acquire/renew
@@ -99,11 +124,31 @@ after a handoff renewal), `TestSlowAcquireResponseKeepsLeaseOrFails`; the handof
 `TestFirstLoopRenewAfterEntrySucceeds`, `TestLoopDoesNotRenewBeforeHandoff` and
 `TestSlowHandoffRenewalRenewsAgainOrFails`; `Close` during an entry —
 `TestCloseDuringTryPromote`, `TestCloseDuringLoopPromote` and
-`TestCloseDuringBlockedAcquire`. Over real S3: `TestLeaseStealFencesWriterS3` (a foreign
+`TestCloseDuringBlockedAcquire`; the read-only handle of the entry —
+`TestPromoteAcceptsNoWriteWhileRenewalsBlock`, `TestPromoteAcceptsNoWriteWhenMigrationFails`
+and `TestWriterEntryThenWriteSucceeds` (at `Open`, at a promotion of the lease loop and at
+a `TryPromote`); the writer connection — `TestEntryWithAFullPublicPool`,
+`TestMigrationRowsReachTheReplica`, `TestResumedTailSurvivesTheEntry` (an unshipped tail in
+the WAL ships through the entry), `TestZeroIdlePoolLosesNoFrame`,
+`TestWriterConnectionIsClosed` (after a failed entry, a demotion, a yield and `Close`) and
+`TestUnleasedWriterMigrates`. Over real S3: `TestLeaseStealFencesWriterS3` (a foreign
 lock replacement fails the holder's next renew, which demotes and fences, and the
 successor continues the generation sequence).
 
 ## 3. Demotion fences the cached handle, including in-flight transactions
+
+**The rule.** The public handle opens a writable connection only while the instance is
+the leader. So a write that starts on a connection that the pool opens or checks anew is
+accepted only for a leader. The reverse does not hold: a yield fences the handle on
+purpose while it still holds the lease (#10). The order of each change of role keeps the
+rule:
+
+- A writer entry turns the handle writable only in its publication, together with the
+  lease and the leadership (#2).
+- The unleased writer runs its migrations on the writer connection, and turns its handle
+  writable after them.
+- A demotion fences the handle first. Only then does it clear the leadership and stop
+  replication.
 
 When an instance loses the lease, its `*sql.DB` stops accepting writes immediately —
 not just on new connections. A transaction begun while leader cannot `Commit` after
@@ -112,9 +157,20 @@ This prevents a demoted writer from committing locally on a lease it no longer h
 — a write that would never replicate and would vanish at the next restore. Reads are
 deliberately *not* fenced: a stale reader sees a consistent old snapshot.
 
+The rule has a limit. What a caller already holds when the role changes is fenced only as
+far as the paragraph above states. Three gaps remain:
+
+- a write that passed the check of its connection, and commits after the fence;
+- a write through `QueryContext`, such as `INSERT ... RETURNING`, or through a prepared
+  statement, on a connection of the old role;
+- a connection that a caller checked out before `Close`.
+
 *Enforced by:* `TestCachedHandleFencedOnDemote`, `TestInFlightTxCannotCommitAfterDemote`,
 `TestCheckedOutConnWriteFencedOnDemote`, `TestReaderTxAcrossRefreshSwapStillReads`
-(the read non-fencing).
+(the read non-fencing). The rule — `TestNoWriteBeforeThePublication` (a write through the
+pool fails just before the publication, while `IsLeader` is false) and
+`TestDemoteFencesBeforeItClearsLeadership` (a write through the pool fails just after the
+fence of a demotion, while `IsLeader` is still true).
 
 ## 4. A clean `Close` is durable and bounded
 

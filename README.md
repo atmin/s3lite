@@ -266,6 +266,15 @@ mode. A follower's handle is read-only (`query_only`), so if you serve traffic
 before promotion, gate *write* paths on `IsLeader`; you never need `IsLeader` or
 `OnPromote` merely to keep a handle valid.
 
+A write that starts on a connection that the pool opens or checks anew is accepted only
+while the instance is the leader. A promotion keeps the handle read-only until the
+promotion has succeeded, and turns it writable together with `IsLeader`. So during a
+promotion such a write fails with the read-only error, and never succeeds only to be lost
+when the promotion fails. Migrations run on a connection that s3lite keeps for itself, so
+a promotion succeeds even while your code holds every connection of the pool. A
+connection, a prepared statement or a transaction that your code already holds when the
+role changes has known gaps ([INVARIANTS.md #3](INVARIANTS.md)).
+
 On demotion the handle is fenced: new writes, writes on a checked-out `*sql.Conn`,
 and the `Commit` of a transaction begun while leader are all rejected, so a demoted
 writer cannot persist locally on a lease it no longer holds. Two foot-guns are on
