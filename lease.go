@@ -120,22 +120,30 @@ func newS3APIClient(ctx context.Context, s3cfg S3Config) (*awss3.Client, error) 
 	}), nil
 }
 
+// publishHook runs in a writer entry after the renewal of the handoff, and before the
+// publication, without db.mu. It is nil in production; a test sets it to stop an entry
+// there.
+var publishHook func()
+
 // becomeLeaderLocked ends a writer entry under the keeper k, after the restore decision
 // and the restore. Its steps run in this order:
 //  1. It removes the position sidecar and records the tenure. Both writes sync a file,
 //     and such a sync can block, so they come before replication starts.
 //  2. It starts replication.
-//  3. It opens the writable handle, runs the migrations and pings, by openWriterLocked.
-//  4. It hands off: k renews once more, and the lease and the leadership are published
-//     together.
+//  3. It opens the writer connection, runs the migrations on it and pings it, by
+//     openWriterLocked. The public handle stays read-only.
+//  4. It hands off: k renews once more. Then one critical section of db.mu publishes the
+//     lease and the leadership, and turns the public handle writable. Nothing that can
+//     block or fail comes after the publication.
 //
-// Every step takes the context of k, so a lost lease ends the step. After each step the
-// entry checks k. When k is not live, the entry stops the replication that it started
-// with a cancelled context and sets the handle read-only, as demote does, and returns
-// the cause. It does the same when a step fails. The caller then ends the entry with
-// endEntry. restored records whether entering the writer role replaced the local file
-// with the replica (a takeover) or resumed it in place; it is surfaced by
-// LastPromoteOutcome.
+// Every step before the publication takes the context of k, so a lost lease ends the
+// step. After each step the entry checks k. When k is not live, the entry stops the
+// replication that it started with a cancelled context, then closes the writer
+// connection, and returns the cause. It does the same when a step fails. The public
+// handle was never writable, so a failed entry leaves no accepted write. The caller then
+// ends the entry with endEntry. restored records whether entering the writer role
+// replaced the local file with the replica (a takeover) or resumed it in place; it is
+// surfaced by LastPromoteOutcome.
 //
 // The caller must hold db.mu. The renewal of the handoff runs without it, so
 // becomeLeaderLocked releases db.mu for that renewal and takes it again for the
@@ -162,12 +170,11 @@ func (db *DB) becomeLeaderLocked(k *leaseKeeper, restored bool) error {
 		return err
 	}
 	// From here on a failure stops the replication that the entry started, as demote does:
-	// a lost lease may already belong to another writer, so no final sync.
+	// a lost lease may already belong to another writer, so no final sync. The writer
+	// connection closes only after replication has stopped.
 	fail := func(err error) error {
 		db.stopReplicationLocked(canceledContext())
-		if db.connector != nil {
-			db.connector.setMode(true)
-		}
+		_ = db.closeWriterLocked()
 		return err
 	}
 	if err := k.cause(); err != nil {
@@ -182,14 +189,18 @@ func (db *DB) becomeLeaderLocked(k *leaseKeeper, restored bool) error {
 
 	db.mu.Unlock()
 	lease, err := k.handoff()
+	if publishHook != nil {
+		publishHook()
+	}
 	db.mu.Lock()
 	if err != nil {
 		return fail(err)
 	}
 	// One publication: the lease loop sees a leader only with a lease that outlives its
-	// first tick.
+	// first tick, and the public handle turns writable only for a leader.
 	db.lease = lease
 	db.isLeader = true
+	db.connector.setMode(false)
 	// A writer entry settles any unshipped-tail obligation: the tail either shipped via
 	// self-succession or was discarded by the restore proof. Clearing eager returns an
 	// on-demand follower to passivity after recovery (see followerTick / initEagerRecovery).
@@ -596,6 +607,8 @@ func (db *DB) demote(cause error) {
 	// a lost lease may already belong to another writer, and pushing now risks a
 	// two-writer conflict. Any writes since the last periodic sync are dropped.
 	db.stopReplicationLocked(canceledContext())
+	// The writer connection closes only after replication has stopped.
+	_ = db.closeWriterLocked()
 	db.mu.Unlock()
 
 	// Fence the handle read-only so the demoted instance cannot keep writing to a
@@ -662,6 +675,8 @@ func (db *DB) doYield(ctx context.Context) error {
 	// opposite of demote's cancelled-context stop).
 	db.mu.Lock()
 	_ = db.stopReplicationLocked(ctx)
+	// The writer connection closes only after replication has stopped.
+	_ = db.closeWriterLocked()
 	db.mu.Unlock()
 
 	// 5. Record the clean-shutdown marker at the synced replica position, reusing
@@ -1043,8 +1058,9 @@ func (db *DB) refreshFollowerOnce(ctx context.Context) (bool, error) {
 
 // promote turns a follower into the writer: it restores the replica's latest
 // state (the previous writer's final sync) and starts replicating. The stable
-// *sql.DB is not replaced — the connector re-dials the restored file writable
-// and drops the superseded read-only connections — so callers keep their handle.
+// *sql.DB is not replaced — the connector re-dials the restored file and drops the
+// superseded connections — so callers keep their handle. The handle stays read-only
+// until the publication of becomeLeaderLocked.
 // Every step runs with the context of the keeper k. On an error the caller ends the
 // entry with endEntry, and the instance stays a read-only follower.
 func (db *DB) promote(k *leaseKeeper) error {
@@ -1065,12 +1081,12 @@ func (db *DB) promote(k *leaseKeeper) error {
 	needRestore := db.promoteNeedsRestore(ctx, lease)
 
 	// Gate connection creation across the (possible) rebuild, so no query observes a
-	// half-restored database, then flip the handle writable. The stable *sql.DB is
-	// never replaced: superseded follower connections are dropped from the pool once
-	// the generation advances, and any handle a caller cached stays valid.
-	swapErr := db.connector.swapFiles(false, func() error {
-		// The swap makes the handle writable, so the position sidecar goes first, while
-		// the gate still holds back every connection.
+	// half-restored database. The handle stays read-only. The stable *sql.DB is never
+	// replaced: superseded follower connections are dropped from the pool once the
+	// generation advances, and any handle a caller cached stays valid.
+	swapErr := db.connector.swapFiles(true, func() error {
+		// The entry writes the local file, so the position sidecar goes first, while the
+		// gate still holds back every connection.
 		if err := removeSidecar(db.replicaPosPath()); err != nil {
 			return err
 		}
@@ -1085,22 +1101,18 @@ func (db *DB) promote(k *leaseKeeper) error {
 	if swapErr != nil {
 		// The rebuild is atomic, so a failed restore left the local files intact:
 		// we genuinely remain a read-only follower still serving our current
-		// snapshot. Re-assert read-only — the swap set the mode writable in its
-		// deferred flip even though fn failed.
-		db.connector.setMode(true)
+		// snapshot.
 		return swapErr
 	}
 
 	db.mu.Lock()
 	if db.closed {
 		// Close ran while we were restoring; do not bring replication back up.
-		db.connector.setMode(true)
 		db.mu.Unlock()
 		return ErrClosed
 	}
 	if err := db.becomeLeaderLocked(k, needRestore); err != nil {
-		db.connector.setMode(true) // remain a read-only follower
-		db.mu.Unlock()
+		db.mu.Unlock() // the handle stayed read-only: a read-only follower remains
 		return err
 	}
 	onPromote := db.onPromote

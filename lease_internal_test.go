@@ -3412,8 +3412,11 @@ func simulateCrash(t *testing.T, db *DB) {
 	db.closed = true                                // neuter the test's deferred Close
 	db.mu.Unlock()
 	if db.DB != nil {
-		_ = db.DB.Close() // release file locks (checkpoints the WAL into the main file)
+		_ = db.DB.Close() // release file locks
 	}
+	db.mu.Lock()
+	_ = db.closeWriterLocked() // the last close of the file checkpoints the WAL into the main file
+	db.mu.Unlock()
 }
 
 // installRestoreCounter routes restoreDBFunc through a call counter (still running the
@@ -8043,7 +8046,6 @@ func (w *writeLoop) stop() int64 {
 }
 
 func TestPromoteAcceptsNoWriteWhileRenewalsBlock(t *testing.T) {
-	t.Skip("fails until the handle turns writable last")
 	// Every renewal of a promotion blocks, so the entry fails at its safe renewal
 	// deadline. A write through the public handle fails at every moment of the promotion,
 	// and the handle is read-only after the entry failed.
@@ -8073,7 +8075,6 @@ func TestPromoteAcceptsNoWriteWhileRenewalsBlock(t *testing.T) {
 }
 
 func TestPromoteAcceptsNoWriteWhenMigrationFails(t *testing.T) {
-	t.Skip("fails until the handle turns writable last")
 	// A migration of a promotion fails, so the entry fails. A write through the public
 	// handle fails at every moment of the promotion.
 	lock := &fakeLock{}
@@ -8096,5 +8097,547 @@ func TestPromoteAcceptsNoWriteWhenMigrationFails(t *testing.T) {
 	}
 	if _, err := db.ExecContext(context.Background(), `INSERT INTO items (name) VALUES ('after')`); err == nil {
 		t.Fatal("the handle accepts writes after the failed promotion")
+	}
+}
+
+// installPublishBarrier makes each writer entry wait just before its publication, until
+// release. reached is closed when the first entry waits there.
+func installPublishBarrier(t *testing.T) (reached <-chan struct{}, release func()) {
+	t.Helper()
+	r, rel := make(chan struct{}), make(chan struct{})
+	var reachOnce, releaseOnce sync.Once
+	release = func() { releaseOnce.Do(func() { close(rel) }) }
+	prev := publishHook
+	publishHook = func() {
+		reachOnce.Do(func() { close(r) })
+		<-rel
+	}
+	t.Cleanup(func() {
+		release()
+		publishHook = prev
+	})
+	return r, release
+}
+
+func TestNoWriteBeforeThePublication(t *testing.T) {
+	// A promotion waits just before its publication: the renewal of the handoff has
+	// succeeded, and the lease and the leadership are not published yet. A write that
+	// starts through the pool fails there, and IsLeader is false. After the publication,
+	// IsLeader is true and the same write succeeds.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	db := openEntryFollower(t, newFilledReplica(t))
+	reached, release := installPublishBarrier(t)
+
+	promoted := make(chan error, 1)
+	go func() {
+		ok, err := db.TryPromote(ctx)
+		if err == nil && !ok {
+			err = errors.New("TryPromote returned false")
+		}
+		promoted <- err
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the promotion never reached its publication")
+	}
+	if db.IsLeader() {
+		t.Fatal("IsLeader is true before the publication")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES ('before')`); err == nil {
+		t.Fatal("the pool accepted a write before the publication")
+	}
+
+	release()
+	select {
+	case err := <-promoted:
+		if err != nil {
+			t.Fatalf("TryPromote: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the promotion did not end after the barrier")
+	}
+	if !db.IsLeader() {
+		t.Fatal("IsLeader is false after the publication")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES ('after')`); err != nil {
+		t.Fatalf("the pool rejects a write after the publication: %v", err)
+	}
+	if got := strings.Join(itemNames(t, db), ","); got != "v1,after" {
+		t.Fatalf("the writer reads %q, want v1,after", got)
+	}
+}
+
+// extraSchema is a migration that only the instance under test runs.
+const extraSchema = `CREATE TABLE IF NOT EXISTS extra (k TEXT)`
+
+func TestWriterEntryThenWriteSucceeds(t *testing.T) {
+	// After a writer entry that succeeded, a write through the public handle succeeds at
+	// once, and the migrations of the entry are applied: at Open, at a promotion of the
+	// lease loop, and at a TryPromote of an OnDemandPromotion follower.
+	ctx := context.Background()
+	assertWritable := func(t *testing.T, db *DB) {
+		t.Helper()
+		if !db.IsLeader() {
+			t.Fatal("the instance does not lead after its writer entry")
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO extra (k) VALUES ('v')`); err != nil {
+			t.Fatalf("a write right after the writer entry failed: %v", err)
+		}
+	}
+	t.Run("open", func(t *testing.T) {
+		installFakeLeaser(t, &fakeLock{})
+		db, err := openEntryWriter(filepath.Join(t.TempDir(), "node.sqlite3"), "file://"+t.TempDir(), RoleWriter, extraSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		assertWritable(t, db)
+	})
+	t.Run("promotion", func(t *testing.T) {
+		lock := &fakeLock{}
+		installFakeLeaser(t, lock)
+		replicaDir := "file://" + t.TempDir()
+		leader, err := Open(ctx, Config{
+			LocalPath: filepath.Join(t.TempDir(), "leader.sqlite3"), BackupTo: replicaDir,
+			Role: RoleWriter, Owner: "leader", LeaseTTL: 300 * time.Millisecond, Migrations: []string{itemsSchema},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, err := Open(ctx, Config{
+			LocalPath: filepath.Join(t.TempDir(), "node.sqlite3"), BackupTo: replicaDir,
+			Role: RoleAuto, Owner: "node", LeaseTTL: 300 * time.Millisecond, Migrations: []string{itemsSchema, extraSchema},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := leader.Close(); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 5*time.Second, db.IsLeader, "the lease loop to promote")
+		assertWritable(t, db)
+	})
+	t.Run("on-demand", func(t *testing.T) {
+		installFakeLeaser(t, &fakeLock{})
+		db := openEntryFollower(t, newFilledReplica(t), extraSchema)
+		if ok, err := db.TryPromote(ctx); !ok || err != nil {
+			t.Fatalf("TryPromote = (%v, %v), want (true, nil)", ok, err)
+		}
+		assertWritable(t, db)
+	})
+}
+
+// migratedRow is a migration that writes the row "migrated" once.
+const migratedRow = `INSERT INTO items (name) SELECT 'migrated' WHERE NOT EXISTS (SELECT 1 FROM items WHERE name = 'migrated')`
+
+func TestMigrationRowsReachTheReplica(t *testing.T) {
+	// A migration that writes a row ships it: a fresh restore after Close holds it, at
+	// Open and at a promotion.
+	ctx := context.Background()
+	t.Run("open", func(t *testing.T) {
+		installFakeLeaser(t, &fakeLock{})
+		replicaDir := "file://" + t.TempDir()
+		db, err := openEntryWriter(filepath.Join(t.TempDir(), "node.sqlite3"), replicaDir, RoleWriter, migratedRow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(restoreNames(t, ctx, replicaDir), ","); got != "migrated" {
+			t.Fatalf("a fresh restore holds %q, want migrated", got)
+		}
+	})
+	t.Run("promotion", func(t *testing.T) {
+		installFakeLeaser(t, &fakeLock{})
+		replicaDir := newFilledReplica(t)
+		db := openEntryFollower(t, replicaDir, migratedRow)
+		if ok, err := db.TryPromote(ctx); !ok || err != nil {
+			t.Fatalf("TryPromote = (%v, %v), want (true, nil)", ok, err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(restoreNames(t, ctx, replicaDir), ","); got != "v1,migrated" {
+			t.Fatalf("a fresh restore holds %q, want v1,migrated", got)
+		}
+	})
+}
+
+// holdFileOpen opens a connection to the database at path and keeps it open until
+// release, or until the end of the test. While it is open, no other close is the last
+// close of the file, so SQLite runs no checkpoint at such a close, and the WAL keeps its
+// frames.
+func holdFileOpen(t *testing.T, path string) (release func()) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := raw.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.PingContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			_ = conn.Close()
+			_ = raw.Close()
+		})
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// installNoMonitor makes each litestream store that a writer opens run no monitor, so
+// litestream syncs only when s3lite asks it to: at Sync, at a yield and at Close.
+func installNoMonitor(t *testing.T) {
+	t.Helper()
+	prev := openStoreFunc
+	openStoreFunc = func(ctx context.Context, store *litestream.Store) error {
+		for _, d := range store.DBs() {
+			d.MonitorInterval = 0
+		}
+		return prev(ctx, store)
+	}
+	t.Cleanup(func() { openStoreFunc = prev })
+}
+
+// walFrames returns the number of frames in the WAL of the database at path.
+func walFrames(t *testing.T, path string) int64 {
+	t.Helper()
+	fi, err := os.Stat(path + "-wal")
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	const header, frameHeader, pageSize = 32, 24, 4096
+	if fi.Size() < header {
+		return 0
+	}
+	return (fi.Size() - header) / (frameHeader + pageSize)
+}
+
+func TestResumedTailSurvivesTheEntry(t *testing.T) {
+	// A writer crashes with an unshipped tail in its WAL. Its next writer entry resumes
+	// the file in place by the tenure proof, and runs a migration that writes a row. The
+	// caller then writes a row through a pool that keeps no idle connection. litestream
+	// runs no monitor, so it syncs first at Close. A fresh restore after Close holds the
+	// tail, the row of the migration and the row of the caller.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+
+	w1, err := openEntryWriter(localPath, replicaDir, RoleWriter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := holdFileOpen(t, localPath) // the crash below leaves the tail in the WAL
+	for _, n := range []string{"v1", "v2"} {
+		if _, err := w1.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w1.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"tail-1", "tail-2"} { // committed, never shipped
+		if _, err := w1.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	simulateCrash(t, w1)
+	if walFrames(t, localPath) == 0 {
+		t.Fatal("the WAL holds no frames after the crash: the tail is not in the WAL")
+	}
+
+	restores := installRestoreCounter(t)
+	installNoMonitor(t)
+	// The migration runs on the writer connection: from there on, only the instance holds
+	// the file open.
+	installMigrationHook(t, release)
+	lock.expire()
+	w2, err := openEntryWriter(localPath, replicaDir, RoleWriter, hookMigration, migratedRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWriterEntry(t, w2, restores.Load(), 0)
+	w2.SetMaxIdleConns(0)
+	if _, err := w2.ExecContext(ctx, `INSERT INTO items (name) VALUES ('after')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := "v1,v2,tail-1,tail-2,migrated,after"
+	if got := strings.Join(restoreNames(t, ctx, replicaDir), ","); got != want {
+		t.Fatalf("a fresh restore holds %q, want %q", got, want)
+	}
+}
+
+func TestZeroIdlePoolLosesNoFrame(t *testing.T) {
+	// A caller sets the public pool to keep no idle connection, so each write opens and
+	// closes a connection of its own. Rows that the caller writes right after the writer
+	// entry, before the first sync of litestream, are in a fresh restore after Close:
+	// the writer connection keeps the file open, so no close of the pool is the last.
+	// litestream runs no monitor, so it syncs first at Close.
+	lock := &fakeLock{}
+	installFakeLeaser(t, lock)
+	ctx := context.Background()
+	replicaDir := "file://" + t.TempDir()
+	localPath := filepath.Join(t.TempDir(), "node.sqlite3")
+
+	w1, err := openEntryWriter(localPath, replicaDir, RoleWriter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w1.ExecContext(ctx, `INSERT INTO items (name) VALUES ('v1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := w1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	installNoMonitor(t)
+	w2, err := openEntryWriter(localPath, replicaDir, RoleWriter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2.SetMaxIdleConns(0)
+	want := []string{"v1"}
+	for i := 0; i < 50; i++ {
+		name := fmt.Sprintf("row-%d", i)
+		if _, err := w2.ExecContext(ctx, `INSERT INTO items (name) VALUES (?)`, name); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, name)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := restoreNames(t, ctx, replicaDir); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("a fresh restore holds %v, want %v", got, want)
+	}
+}
+
+func TestEntryWithAFullPublicPool(t *testing.T) {
+	// A caller holds every connection of the public pool. A promotion still succeeds,
+	// because the entry runs its migrations on the writer connection.
+	installFakeLeaser(t, &fakeLock{})
+	ctx := context.Background()
+	db := openEntryFollower(t, newFilledReplica(t), extraSchema)
+	db.SetMaxOpenConns(2)
+	var held []*sql.Conn
+	for i := 0; i < 2; i++ {
+		c, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+
+	promoteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ok, err := db.TryPromote(promoteCtx)
+	if !ok || err != nil {
+		t.Fatalf("TryPromote with a full public pool = (%v, %v), want (true, nil)", ok, err)
+	}
+	for _, c := range held {
+		_ = c.Close()
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO extra (k) VALUES ('v')`); err != nil {
+		t.Fatalf("a write after the promotion failed: %v", err)
+	}
+}
+
+// openerGoroutines returns the number of goroutines that open connections for a
+// *sql.DB. Each open *sql.DB runs one.
+func openerGoroutines() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "database/sql.(*DB).connectionOpener")
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// writerOf returns the pool of the writer connection of db, or nil.
+func writerOf(db *DB) *sql.DB {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.writerDB
+}
+
+// assertWriterClosed checks that w, the pool of a writer connection, is closed: it
+// holds no connection, and its goroutine has ended. It also checks that db keeps no
+// writer connection, and that the openers of db.DB and of no other pool of db run.
+func assertWriterClosed(t *testing.T, db *DB, w *sql.DB, openers int) {
+	t.Helper()
+	if w == nil {
+		t.Fatal("the writer entry opened no writer connection")
+	}
+	if n := w.Stats().OpenConnections; n != 0 {
+		t.Fatalf("the writer connection still holds %d connections to the file", n)
+	}
+	if err := w.PingContext(context.Background()); err == nil || !strings.Contains(err.Error(), "database is closed") {
+		t.Fatalf("a ping of the closed writer pool = %v, want sql: database is closed", err)
+	}
+	if got := writerOf(db); got != nil {
+		t.Fatal("the instance still keeps a writer connection")
+	}
+	waitFor(t, 2*time.Second, func() bool { return openerGoroutines() <= openers }, "the goroutine of the writer pool to end")
+}
+
+func TestWriterConnectionIsClosed(t *testing.T) {
+	// The writer connection closes at each end of the writer role: a failed entry, a
+	// demotion, a yield and Close. No connection of it stays open, and no goroutine of it
+	// stays. A follower refresh after the demotion replaces the local file.
+	ctx := context.Background()
+	t.Run("failed entry", func(t *testing.T) {
+		installFakeLeaser(t, &fakeLock{})
+		var w *sql.DB
+		var entry *DB
+		installMigrationHook(t, func() { w = entry.writerDB }) // the entry holds db.mu
+		db := openEntryFollower(t, newFilledReplica(t), hookMigration, `THIS IS NOT VALID SQL`)
+		entry = db
+		openers := openerGoroutines()
+		if ok, err := db.TryPromote(ctx); ok || err == nil {
+			t.Fatalf("TryPromote = (%v, %v), want the error of the migration", ok, err)
+		}
+		assertWriterClosed(t, db, w, openers)
+	})
+	t.Run("demotion", func(t *testing.T) {
+		lock := &fakeLock{}
+		installFakeLeaser(t, lock)
+		replicaDir := "file://" + t.TempDir()
+		db, err := Open(ctx, Config{
+			LocalPath: filepath.Join(t.TempDir(), "node.sqlite3"), BackupTo: replicaDir,
+			Role: RoleWriter, Owner: "node", LeaseTTL: 300 * time.Millisecond, Migrations: []string{itemsSchema},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES ('v1')`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		w := writerOf(db)
+		openers := openerGoroutines() - 1
+		demoted := make(chan struct{})
+		db.OnDemote(func(error) { close(demoted) })
+		lock.steal("thief", time.Minute)
+		select {
+		case <-demoted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the writer did not demote")
+		}
+		// Stop the lease loop, so the demoted instance does not promote again.
+		db.loopCancel()
+		db.wg.Wait()
+		assertWriterClosed(t, db, w, openers)
+
+		// A peer leads and writes. The refresh of the demoted instance replaces its local
+		// file with the state of the replica.
+		lock.mu.Lock()
+		lock.lease = nil
+		lock.mu.Unlock()
+		writeAsPeer(t, replicaDir, "peer")
+		if advanced, err := db.Refresh(ctx); err != nil || !advanced {
+			t.Fatalf("Refresh after the demotion = (%v, %v), want (true, nil)", advanced, err)
+		}
+		if got := strings.Join(itemNames(t, db), ","); got != "v1,peer" {
+			t.Fatalf("the follower reads %q after the refresh, want v1,peer", got)
+		}
+	})
+	t.Run("yield", func(t *testing.T) {
+		installFakeLeaser(t, &fakeLock{})
+		db := openEntryFollower(t, newFilledReplica(t))
+		openers := openerGoroutines()
+		if ok, err := db.TryPromote(ctx); !ok || err != nil {
+			t.Fatalf("TryPromote = (%v, %v), want (true, nil)", ok, err)
+		}
+		w := writerOf(db)
+		if err := db.YieldLease(ctx); err != nil {
+			t.Fatalf("YieldLease: %v", err)
+		}
+		assertWriterClosed(t, db, w, openers)
+	})
+	t.Run("close", func(t *testing.T) {
+		installFakeLeaser(t, &fakeLock{})
+		openers := openerGoroutines()
+		db, err := openEntryWriter(filepath.Join(t.TempDir(), "node.sqlite3"), "file://"+t.TempDir(), RoleWriter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := writerOf(db)
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertWriterClosed(t, db, w, openers)
+	})
+}
+
+func TestUnleasedWriterMigrates(t *testing.T) {
+	// The unleased writer runs its migrations on the writer connection, and its handle
+	// is writable after Open, with a file:// replica and with none. A failed migration
+	// fails Open.
+	ctx := context.Background()
+	for _, replicated := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no replica", true: "file replica"}[replicated], func(t *testing.T) {
+			cfg := Config{LocalPath: filepath.Join(t.TempDir(), "node.sqlite3"), Migrations: []string{itemsSchema, migratedRow}}
+			if replicated {
+				cfg.BackupTo = "file://" + t.TempDir()
+			}
+			db, err := Open(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !db.IsLeader() {
+				t.Fatal("the unleased writer does not lead")
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO items (name) VALUES ('after')`); err != nil {
+				t.Fatalf("the handle rejects a write after Open: %v", err)
+			}
+			if got := strings.Join(itemNames(t, db), ","); got != "migrated,after" {
+				t.Fatalf("the writer reads %q, want migrated,after", got)
+			}
+			w := writerOf(db)
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if w == nil || w.PingContext(ctx) == nil {
+				t.Fatal("the writer connection is not closed after Close")
+			}
+			if replicated {
+				if got := strings.Join(restoreNames(t, ctx, cfg.BackupTo), ","); got != "migrated,after" {
+					t.Fatalf("a fresh restore holds %q, want migrated,after", got)
+				}
+			}
+
+			cfg.LocalPath = filepath.Join(t.TempDir(), "broken.sqlite3")
+			cfg.Migrations = []string{itemsSchema, `THIS IS NOT VALID SQL`}
+			if db, err := Open(ctx, cfg); err == nil {
+				db.Close()
+				t.Fatal("Open succeeded with a failed migration")
+			} else if !strings.Contains(err.Error(), "migration 1") {
+				t.Fatalf("Open = %v, want the error of the migration", err)
+			}
+		})
 	}
 }

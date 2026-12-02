@@ -305,6 +305,17 @@ type DB struct {
 	connector *stableConnector
 	lsDB      *litestream.DB
 	store     *litestream.Store
+
+	// writerDB is the pool of the writer connection, with exactly one connection, and
+	// writer is that connection. A writer entry opens it after replication has started,
+	// and runs the migrations on it. It stays open while the instance writes, so the file
+	// stays open even when the public pool closes every connection: SQLite runs a
+	// checkpoint at the last close of a file, and litestream can skip frames after a
+	// checkpoint that it did not start. It closes only after replication has stopped.
+	// No caller sees it. Guarded by mu.
+	writerDB *sql.DB
+	writer   *sql.Conn
+
 	// lastSyncAt carries the replica's last successful sync across lease
 	// handoffs. A promote builds a fresh litestream DB whose own
 	// LastSuccessfulSyncAt starts at zero, so ReplicationStatus floors on this
@@ -544,9 +555,12 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 		}
 		if err := db.openWriterLocked(ctx); err != nil {
 			db.closeReplication(ctx)
+			_ = db.closeWriterLocked()
 			return nil, err
 		}
+		// The handle turns writable only after the migrations.
 		db.isLeader = true
+		db.connector.setMode(false)
 		// A sole writer can never be taken over, so a resumed local file was not rewound;
 		// only a first-ever entry with no prior local file reads as restored (the same
 		// conservative default as the leased paths). Generation 0 — there is no lease.
@@ -698,7 +712,9 @@ func (db *DB) startReplicationLocked(ctx context.Context) error {
 
 // ensureHandleLocked creates the single stable *sql.DB the first time it is
 // needed. sql.OpenDB is lazy, so this is safe to call before the local file
-// exists. The caller must hold db.mu (or be in single-threaded Open).
+// exists. The handle starts read-only: a writer turns it writable only after its
+// writer entry has succeeded. The caller must hold db.mu (or be in single-threaded
+// Open).
 func (db *DB) ensureHandleLocked() error {
 	if db.connector != nil {
 		return nil
@@ -707,14 +723,17 @@ func (db *DB) ensureHandleLocked() error {
 	if err != nil {
 		return err
 	}
-	db.connector = newStableConnector(drv, db.cfg.LocalPath, false, db.cfg.Synchronous, db.cfg.TxLock, db.cfg.BackupTo != "")
+	db.connector = newStableConnector(drv, db.cfg.LocalPath, true, db.cfg.Synchronous, db.cfg.TxLock, db.cfg.BackupTo != "")
 	db.DB = sql.OpenDB(db.connector)
 	return nil
 }
 
-// openWriterLocked puts the stable handle into read-write mode, runs migrations,
-// and verifies connectivity. On promote the local file has already been swapped
-// into place; here we only flip the mode and migrate. The caller must hold db.mu
+// openWriterLocked opens the writer connection, runs the migrations on it, and pings
+// it. The stable handle stays read-only: the caller turns it writable after the writer
+// entry has succeeded. On promote the local file has already been swapped into place.
+// The writer connection uses the DSN of a writer, so with a replica it runs no
+// autocheckpoint. On an error the writer connection stays open: the caller closes it
+// with closeWriterLocked after it has stopped replication. The caller must hold db.mu
 // (or be in single-threaded Open).
 func (db *DB) openWriterLocked(ctx context.Context) error {
 	// Every writable open passes here, the leader and the unleased writer alike. Local
@@ -726,13 +745,44 @@ func (db *DB) openWriterLocked(ctx context.Context) error {
 	if err := db.ensureHandleLocked(); err != nil {
 		return err
 	}
-	db.connector.setMode(false)
+	writerDB, err := sql.Open("sqlite", buildDSN(db.cfg.LocalPath, false, db.cfg.Synchronous, db.cfg.TxLock, db.cfg.BackupTo != ""))
+	if err != nil {
+		return fmt.Errorf("s3lite: open the writer connection: %w", err)
+	}
+	writerDB.SetMaxOpenConns(1)
+	db.writerDB = writerDB
+	if db.writer, err = writerDB.Conn(ctx); err != nil {
+		return fmt.Errorf("s3lite: open the writer connection: %w", err)
+	}
+	// Each migration ends within its own call, so the writer connection holds no
+	// transaction open afterwards, and never blocks a checkpoint of litestream.
 	for i, m := range db.cfg.Migrations {
-		if _, err := db.DB.ExecContext(ctx, m); err != nil {
+		if _, err := db.writer.ExecContext(ctx, m); err != nil {
 			return fmt.Errorf("s3lite: migration %d: %w", i, err)
 		}
 	}
-	return db.DB.PingContext(ctx)
+	return db.writer.PingContext(ctx)
+}
+
+// closeWriterLocked closes the writer connection, when one is open. Call it only after
+// replication has stopped: the close can be the last close of the file, and SQLite runs
+// a checkpoint then. The caller must hold db.mu (or be in single-threaded Open).
+func (db *DB) closeWriterLocked() error {
+	if db.writerDB == nil {
+		return nil
+	}
+	var err error
+	if db.writer != nil {
+		err = db.writer.Close()
+	}
+	if cerr := db.writerDB.Close(); err == nil {
+		err = cerr
+	}
+	db.writer, db.writerDB = nil, nil
+	if err != nil {
+		return fmt.Errorf("s3lite: close the writer connection: %w", err)
+	}
+	return nil
 }
 
 // openFollowerLocked puts the stable handle into read-only mode without
@@ -818,6 +868,9 @@ func (db *DB) CloseContext(ctx context.Context) error {
 		save(db.DB.Close())
 	}
 	save(db.closeReplication(ctx))
+	// The writer connection closes last, after replication has stopped, so the public
+	// handle never closes the file for the last time while litestream runs.
+	save(db.closeWriterLocked())
 	// Record a clean-shutdown marker so a later restart that re-acquires the lease
 	// directly at Open can prove the local file still matches the replica and resume in
 	// place instead of re-downloading it (see openDirectNeedsRestore). Only when we were
